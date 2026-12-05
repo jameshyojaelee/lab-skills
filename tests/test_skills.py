@@ -141,6 +141,78 @@ def test_countess_timecourse_config():
             raise AssertionError('Duplicate ID was accepted')
 
 
+
+def test_countess_image_recount():
+    import csv, json
+    import numpy as np
+    from PIL import Image
+    import image_recount
+
+    rng = np.random.default_rng(7)
+    H, W = 400, 500
+    with tempfile.TemporaryDirectory() as td:
+        for cid, name, has_bleed, true_frac, grid_shape in [
+            ('2001', 'WT_rep1', False, 0.20, (20, 10)),
+            ('2002', 'Slc_rep1', True, 0.25, (20, 10)),
+            ('2003', 'Slc_high_rep1', True, 0.80, (20, 10)),
+            ('2004', 'WT_smallN_rep1', False, 0.70, (10, 6)),
+            ('2005', 'Slc_zero_rep1', True, 0.00, (20, 10)),
+        ]:
+            d = os.path.join(td, name)
+            os.makedirs(d)
+            cfp = np.full((H, W), 50.0, dtype=float)
+            gfp = np.full((H, W), 20.0, dtype=float)
+            cells = []
+            xs = np.linspace(25, W - 25, grid_shape[0])
+            ys = np.linspace(25, H - 25, grid_shape[1])
+            pts = [(x, y) for y in ys for x in xs]
+            n = len(pts)
+            is_pos = np.arange(n) < int(round(n * true_frac))
+            rng.shuffle(is_pos)
+            for idx, ((cx, cy), pos) in enumerate(zip(pts, is_pos)):
+                g_val = float(rng.uniform(10.0, 45.0)) if has_bleed else float(rng.normal(1.0, 0.4))
+                c_bg = 3.0 + (0.45 * g_val if has_bleed else 0.0) + float(rng.normal(0.0, 0.6))
+                c_val = c_bg + (float(rng.uniform(18.0, 45.0)) if pos else 0.0)
+                yy, xx = np.ogrid[:H, :W]
+                m = (xx - cx) ** 2 + (yy - cy) ** 2 <= 6.0 ** 2
+                cfp[m] = np.clip(50.0 + c_val, 0, 255)
+                gfp[m] = np.clip(20.0 + g_val, 0, 255)
+                cells.append(dict(
+                    PosX=float(cx), PosY=float(cy), RadiusMajor=6.0, RadiusMinor=6.0,
+                    OrientationDegrees=0.0, Size=12.0, IsValid=True, ClumpIndex=None,
+                    IsFluorescent=[bool(pos or (has_bleed and g_val > 25.0))],
+                    FluorescentBrightness=[float(50.0 + c_val)],
+                ))
+            Image.fromarray(np.round(cfp).astype(np.uint8)).save(os.path.join(d, f'{name}_CFP.tiff'))
+            Image.fromarray(np.round(gfp).astype(np.uint8)).save(os.path.join(d, f'{name}_GFP.tiff'))
+            with open(os.path.join(d, f'{name}_Cloud.json'), 'w') as fh:
+                json.dump(dict(CellTypeResults=[
+                    dict(CellType='Brightfield', Cells=cells),
+                    dict(CellType='Epi1', Cube=dict(Name='CFP'), FluorescentIndex=0, NormalizedLightIntensity=80.0),
+                    dict(CellType='Epi2', Cube=dict(Name='GFP'), FluorescentIndex=1, NormalizedLightIntensity=80.0),
+                ]), fh)
+            with open(os.path.join(d, f'{name}.csv'), 'w', newline='') as fh:
+                w = csv.DictWriter(fh, fieldnames=['Count ID', 'Sample name', 'Date & Time', 'Total cells counted'])
+                w.writeheader()
+                w.writerow({'Count ID': cid, 'Sample name': name, 'Date & Time': '2026-12-03 08:00:00', 'Total cells counted': n})
+        reads, groups, warnings = image_recount.run([td], outdir=os.path.join(td, 'out'), make_plot=True)
+        by_id = {r['count_id']: r for r in reads}
+        assert by_id['2001']['method'] == 'single_channel(CFP)'
+        assert abs(by_id['2001']['recount_pct'] - 20.0) < 2.5, by_id['2001']
+        assert by_id['2002']['method'] == 'linear_bleed(GFP->CFP)'
+        assert abs(by_id['2002']['recount_pct'] - 25.0) < 2.5, by_id['2002']
+        assert abs(by_id['2002']['bleed_slope'] - 0.45) < 0.06, by_id['2002']
+        assert by_id['2003']['method'] == 'linear_bleed(GFP->CFP)'
+        assert abs(by_id['2003']['recount_pct'] - 80.0) < 3.0, by_id['2003']
+        assert abs(by_id['2003']['bleed_slope'] - 0.45) < 0.08, by_id['2003']
+        assert abs(by_id['2004']['recount_pct'] - 70.0) < 4.0, by_id['2004']
+        assert by_id['2005']['method'] == 'linear_bleed(GFP->CFP)'
+        assert by_id['2005']['recount_pct'] < 2.5, by_id['2005']
+        assert abs(by_id['2005']['bleed_slope'] - 0.45) < 0.06, by_id['2005']
+        assert os.path.exists(os.path.join(td, 'out', 'recount_comparison.png'))
+        assert os.path.exists(os.path.join(td, 'out', 'recount_diagnostics.png'))
+
+
 if __name__ == '__main__':
     for name, fn in list(globals().items()):
         if name.startswith('test_'):

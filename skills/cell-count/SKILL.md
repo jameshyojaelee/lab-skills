@@ -24,6 +24,30 @@ python3 scripts/cell_count.py COUNTESS_DIR [--group-regex '(.*)_r\d+'] [--seed-c
 
 Outputs: `reads.csv`, `groups.csv`, `summary.json`, `counts.png`, `fluorescence.png`, `brightness.png`.
 
+### Raw-image fluorescence recount (recommended for all Countess 3 FL fluorescence data)
+
+Instrument gates drift between reads and do not subtract bleed-through (such as eYFP into CFP).
+Run `scripts/image_recount.py` on the raw export folders to measure per-cell net fluorescence directly
+from `<name>_<CHANNEL>.tiff` (and optional `<name>_<BLEED>.tiff`) using Brightfield object positions
+from `Cloud.json` and local cell-free annulus backgrounds:
+
+```
+python3 scripts/image_recount.py COUNTESS_DIR [COUNTESS_DIR ...] \
+  [--channel CFP] [--bleed-channel GFP] [--bleed-mode auto|none|linear] \
+  [--bleed-regex 'Slc17a7|YFP'] [--group-regex '(.*)_r\d+'] [--k-sigma 3.0] [--outdir out]
+```
+
+- **Single-channel reads**: finds the leftmost prominent negative-population KDE mode (robust even
+  above 80% positivity or low N) and gates positives at `mode + k` robust left-tail SD (default `k=3`,
+  also reporting `k+1` strict bound, Wilson 95% CIs, and reflected-mode excess `1 - 2*P(x <= mode)`
+  to capture dim positives overlapping the negative right shoulder).
+- **Bleed-through reads** (auto-detected when bleed-channel 75th percentile > 6, or forced via
+  `--bleed-mode linear` / `--bleed-regex`): fits the optical bleed slope via 1D Radon peak-sharpness
+  projection along the lower negative ridge (`primary_neg = alpha + beta * bleed`), then applies
+  leftmost-mode gating to the residual.
+- Outputs: `recount_reads.csv`, `recount_groups.csv`, `recount_summary.json`,
+  `recount_comparison.{pdf,png,caption.txt}`, `recount_diagnostics.{pdf,png,caption.txt}`.
+
 For a reusable longitudinal plot, run `python3 scripts/cell_count_timecourse.py CONFIG.json`.
 The private JSON config supplies `input_globs` (relative to the config), `arm_regex` with a named
 `arm` group, `arm_labels`, `channel`, `start_time` (ISO timestamp), `outdir`, and optional `start_label` (default

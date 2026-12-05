@@ -9,3 +9,9 @@
 - Brightfield-based counts without trypan blue give no live/dead split.
 - Reads of the same sample on the same day are replicates; order them by Count ID.
 - For low fluorescent fractions, pool counted cells across replicate reads and give a Wilson interval.
+- Never trust raw Countess auto-gates when comparing across lines or when an overlapping fluorophore
+  (e.g. eYFP in Slc17a7 lines) bleeds into the reporter channel (CFP). Use `scripts/image_recount.py`
+  for annulus background subtraction and linear Theil-Sen bleed correction.
+- Optical bleed-through is additive + linear (`CFP_neg = alpha + beta * GFP`), not a fixed ratio;
+  dimmer GFP lines with higher cell autofluorescence (e.g. Neuro2A) break fixed CFP/GFP ratio cutoffs
+  but are separated cleanly by the linear bleed residual.
