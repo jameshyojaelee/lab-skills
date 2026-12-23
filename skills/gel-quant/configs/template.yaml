@@ -1,6 +1,8 @@
 # gel-quant config template. Copy next to the image and edit. Pixel values are image rows/columns.
 image: my_gel.scn            # .scn (preferred), .tif
 outdir: out
+# um_per_px: 104.2           # physical size of one image pixel, if known; .scn files carry it. Never guess it.
+# controls: {present: [no_enzyme_control], missing: [no_incoming_oligo]}   # besides marker and standard lanes
 # saturation: 4095           # override if the auto value is wrong (8-bit TIFF: 254; .scn: scanner max)
 
 profile:

@@ -13,14 +13,16 @@ This repo holds analysis skills. For a matching task, read the skill's `SKILL.md
 Reporting rules for every skill: `_shared/CONVENTIONS.md`.
 Figure rules for every figure, in any skill or ad hoc: `_shared/FIGURES.md`; draw with `_shared/labstyle.py`
 (`labstyle.figure()` to create, `labstyle.save()` to write PDF + PNG + caption and check the rules).
+Run records (`summary.json`, `run.osi.json`) are written with `_shared/osi_run.py`; a new script uses it too.
 
 Rules:
 - Run the scripts with a config; do not rewrite the analysis inline. If the script cannot do
   what is needed, extend it, add a test, and keep project-specific values in configs.
-- Run `python3 tests/test_skills.py` after any script change. Results for the examples must not change
+- Run `uv run pytest -q` (or `python3 -m pytest -q tests`) after any script change. Results for the examples must not change
   unless the change is intended and the expected files are updated in the same commit.
 - Report with the QC and reporting sections of the SKILL.md: define every metric, list controls
-  present and missing, mark bounds from clipping, label claims verified / inferred / estimate.
+  present and missing, mark bounds from clipping, label claims verified / inferred / estimate. Report `refused`,
+  `missing_evidence` and `import_error` in those words; none of them means the check passed.
 - Every figure goes through `labstyle.save()`; fix every FIGURE WARNING before handing a figure over, then
   open the PNG and look at it. Captions go in the notebook or chat, not in the image.
 - Plain language, no em dashes.

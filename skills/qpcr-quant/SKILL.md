@@ -11,8 +11,8 @@ checks, QC tables and two figures. Script: `scripts/qpcr_quant.py`. Example layo
 
 ## Inputs to collect before running
 
-1. **Export file** from QuantStudio (Results sheet must have a `Well` header row and a `CT` column;
-   set `ct_column` if it differs).
+1. **Export file** from QuantStudio (Results sheet must have a `Well` header row and the columns `Well Position`
+   and `CT`; set `ct_column` if it differs). The run stops if one is missing. Include the Melt Curve Result sheet.
 2. **Plate map:** which wells are standards (with copies), samples, bare-bead and NTC controls.
 3. **Standards:** stock concentration, dilution to the top standard, template volume, fold steps.
 4. **Single-bead blocks:** wells and planned beads per well (lambda).
@@ -45,12 +45,16 @@ checks, QC tables and two figures. Script: `scripts/qpcr_quant.py`. Example layo
 - Standard curve: efficiency 90-110%, R^2 >= 0.99, residuals without a trend.
 - Melt: every sample and standard well one peak at the product Tm (+-1.5 °C). Bare beads and NTC
   only primer-dimer (low Tm) or no amplification. Wells with master mix but no template are not NTCs.
+- `melt_status` per well (`wells.csv`) and overall (`summary.json` -> `melt`): `pass`, `fail`, `missing_evidence` (no Tm, or no
+  melt sheet in the export), `import_error` (the sheet is there but could not be read) or `not_evaluated` (no
+  `product_tm` in the config). Only `pass` is a pass. For the others say that melt was not checked, and why.
 - Single-bead: a clear Ct gap between bead and no-bead wells; fitted lambda near planned. If
   bead-positive wells drop column by column in dispensing order, beads settled in the source.
 - Background: no-bead wells that amplify mean free product in the suspension. Check it scales with
   the volume of suspension per well. Report it; it matters for printing (free oligos land anywhere).
 - Bulk: dilution check within ~0.5 cycle; replicate spread.
-- Every copy number must fall inside the standard range.
+- Every copy number must fall inside the standard range. Bulk values outside it are reported as bounds; a
+  single-bead median with bead wells outside it is refused.
 
 ## Report
 

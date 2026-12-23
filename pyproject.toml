@@ -1,0 +1,43 @@
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+[project]
+name = "lab-skills"
+version = "0.1.0"
+description = "Instrument-level analysis skills for wet-lab data: gels, qPCR, TapeStation, library quant, Countess"
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.9"
+dependencies = [
+  "numpy>=1.24",
+  "scipy>=1.10",
+  "pandas>=2.0",
+  "matplotlib>=3.7",
+  "pillow>=9.4",
+  "pyyaml>=6.0",
+  "openpyxl>=3.1",
+  "xlrd>=2.0.1",
+]
+
+[project.scripts]
+lab-skills = "lab_skills.__main__:main"
+
+[dependency-groups]
+dev = ["pytest>=8", "jsonschema>=4.18"]
+
+# The wheel keeps the repo's own layout under lab_skills/, so every script finds _shared/ the same way
+# whether it runs from a checkout, a symlinked skill folder or an installed package.
+[tool.hatch.build]
+dev-mode-dirs = ["."]
+
+[tool.hatch.build.targets.wheel]
+only-include = ["lab_skills", "skills", "_shared"]
+
+[tool.hatch.build.targets.wheel.sources]
+"skills" = "lab_skills/skills"
+"_shared" = "lab_skills/_shared"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = [".", "tests"]

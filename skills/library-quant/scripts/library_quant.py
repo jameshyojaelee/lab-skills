@@ -6,7 +6,8 @@ Quantification, Illumina P5/P7 primers), with size correction and a dilution-agr
 
 Reads Bio-Rad CFX Maestro CSV exports ("Quantification Cq Results.csv", optional
 "Quantification Amplification Results_SYBR.csv", "Melt Curve Peak Results.csv") or a QuantStudio
-Results sheet (.xls/.xlsx). Outputs: libraries.csv, standards.csv, summary.json, library_quant.png.
+Results sheet (.xls/.xlsx). Outputs: libraries.csv, standards.csv, summary.json,
+run.osi.json, library_quant.png.
 
 Per library:
   pM in well        = 10^((Cq - intercept) / slope), from the standard curve (log10 pM vs Cq)
@@ -14,9 +15,13 @@ Per library:
   size-corrected nM = mean undiluted pM x standard size / library size / 1000
   fluorometric nM   = ng/ul x 1e6 / (660 x library size)  (if given), and the qPCR / fluorometric ratio
 """
-import argparse, csv, glob, json, os, re, sys
+import argparse, csv, glob, os, re, sys
 import numpy as np
 import yaml
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), '..', '..', '..', '_shared'))
+import labstyle
+import osi_run
 
 
 def norm_well(w):
@@ -85,13 +90,60 @@ def read_amp(export_dir):
     return cyc, {w: np.array([float(r[ci + 1 + j]) for r in rows]) for j, w in enumerate(wells)}
 
 
+def limits(per, fit):
+    """Undiluted pM as (value, bound). Dilutions inside the standard range give a plain mean. When none is
+    inside, the end of the curve gives a limit: '>=' if the wells are above it, '<=' if below or without a Cq."""
+    ok = [p['pM_undiluted'] for p in per if p['in_range']]
+    if ok:
+        return float(np.mean(ok)), ''
+    lo_cq, hi_cq = fit['cq_range']
+    pm = lambda c: 10 ** ((c - fit['intercept']) / fit['slope'])
+    above = [pm(lo_cq) * p['fold'] for p in per if p['cq_mean'] < lo_cq]
+    below = [pm(hi_cq) * p['fold'] for p in per if not p['cq_mean'] < lo_cq]
+    return (float('nan'), '~') if above and below else (max(above), '>=') if above else (min(below), '<=')
+
+
+def record(rec, cfg, fit, libs, pers, melt, cq):
+    """Controls, QC checks and metrics for summary.json and run.osi.json."""
+    rec.control('standard_curve', True)
+    ntc = [w for w in expand(cfg['ntc'])] if cfg.get('ntc') else []
+    rec.control('no_template_control', bool(ntc))
+    rec.check('standard_efficiency', 'pass' if 0.9 <= fit['efficiency'] <= 1.1 else 'flagged', detail='90 to 110%')
+    rec.check('standard_r2', 'pass' if fit['r2'] >= 0.99 else 'flagged', detail='at least 0.99')
+    rec.check('ntc_after_lowest_standard', 'missing_evidence' if not ntc or any(w not in cq for w in ntc)
+              else 'flagged' if any(cq[w] < fit['cq_range'][1] + 3 for w in ntc) else 'pass')
+    rec.metric('standard_efficiency', fit['efficiency'] * 100, '%')
+    rec.metric('standard_r2', fit['r2'], '1')
+    for r, per, s in zip(libs, pers, cfg['libraries']):
+        name = r['name']
+        und, op = limits(per, fit)
+        sds = [p['cq_sd'] for p in per if np.isfinite(p['cq_sd'])]
+        rec.check('standard_range', 'pass' if all(p['in_range'] for p in per) else 'flagged', sample=name)
+        rec.check('replicate_sd', 'missing_evidence' if not sds else 'pass' if max(sds) <= 0.2 else 'flagged', sample=name,
+                  detail='at most 0.2 cycles')
+        rec.check('dilution_agreement', 'missing_evidence' if 'delta_cq' not in r
+                  else 'pass' if abs(r['delta_cq'] - r['delta_cq_expected']) <= 0.5 else 'flagged', sample=name)
+        peaks = [len(melt.get(w, [])) for d in s['dilutions'] for w in expand(d['wells'])]
+        rec.check('single_melt_peak', 'flagged' if any(n > 1 for n in peaks) else 'pass' if all(peaks) else 'missing_evidence',
+                  sample=name)
+        nM = und * fit['standard_size_bp'] / r['size_bp'] / 1000
+        gone = ['a dilution inside the standard range'] if op == '~' else ()
+        rec.metric('library_concentration', nM, 'nmol/L', sample=name, bound=op, missing=gone)
+        if r.get('fluorometric_nM'):
+            rec.metric('qpcr_over_fluorometric', nM / r['fluorometric_nM'], '1', sample=name, bound=op, claim='estimate', missing=gone)
+    rec.table('libraries.csv', 'grouped')
+    rec.table('standards.csv', 'xy')
+
+
 def run(cfg_path, export_dir=None, outdir=None, plots=True):
     cfg = yaml.safe_load(open(cfg_path))
     base = os.path.dirname(os.path.abspath(cfg_path))
     export_dir = export_dir or os.path.join(base, cfg.get('export_dir', '.'))
     outdir = outdir or os.path.join(base, cfg.get('outdir', 'library_quant_out'))
+    rec_ = osi_run.Run('library_quant', outdir, cfg)
     os.makedirs(outdir, exist_ok=True)
     cq, cq_path = read_cq(cfg, export_dir)
+    rec_.input(cq_path)
     st = cfg['standards']
     sw = expand(st['wells']) if 'wells' in st else None
     lv = st['levels'] if 'levels' in st else [dict(pM=float(p), wells=[w]) for p, w in zip(st['pM'], sw)]
@@ -112,7 +164,7 @@ def run(cfg_path, export_dir=None, outdir=None, plots=True):
         warn.append(f'standard curve efficiency {eff*100:.1f}% outside 90-110%')
     if r2 < 0.99:
         warn.append(f'standard curve R2 {r2:.4f} < 0.99')
-    libs = []
+    libs, pers = [], []
     for s in cfg['libraries']:
         size = float(s['size_bp'])
         per = []
@@ -151,7 +203,7 @@ def run(cfg_path, export_dir=None, outdir=None, plots=True):
             rec['melt_tm_mean'] = float(np.mean(tms))
             if any(len(melt.get(w, [])) > 1 for d in s['dilutions'] for w in expand(d['wells'])):
                 warn.append(f"{s['name']}: more than one melt peak in some wells")
-        libs.append(rec)
+        libs.append(rec); pers.append(per)
     for c in cfg.get('ntc', []) and [cfg['ntc']] or []:
         for w in expand(c):
             if np.isfinite(cq.get(w, np.nan)) and cq[w] < fit['cq_range'][1] + 3:
@@ -162,15 +214,11 @@ def run(cfg_path, export_dir=None, outdir=None, plots=True):
         w = csv.writer(fh); w.writerow(['pM', 'Cq', 'residual'])
         for (p, c), r in zip(pts, y - pred):
             w.writerow([p, c, r])
-    json.dump(dict(cq_file=cq_path, standard_curve=fit, standard_tm=std_tm, libraries=libs, warnings=warn),
-              open(os.path.join(outdir, 'summary.json'), 'w'), indent=1, default=float)
+    record(rec_, cfg, fit, libs, pers, melt, cq)
     if plots:
         plot(cfg, fit, pts, libs, read_amp(export_dir), lv, outdir)
+    rec_.write(dict(cq_file=os.path.basename(cq_path), standard_curve=fit, standard_tm=std_tm, libraries=libs, warnings=warn))
     return fit, libs, warn
-
-
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), '..', '..', '..', '_shared'))
-import labstyle
 
 
 def plot(cfg, fit, pts, libs, amp, lv, outdir):
@@ -191,7 +239,7 @@ def plot(cfg, fit, pts, libs, amp, lv, outdir):
     A.set_xlabel('log$_{10}$ pM in well'); A.set_ylabel('Cq'); A.set_title('Standard curve')
     A.legend(loc='lower left')
     A.text(0.97, 0.95, f"efficiency {fit['efficiency']*100:.1f}%, R² {fit['r2']:.4f}", transform=A.transAxes,
-           ha='right', va='top', fontsize=6, color=labstyle.MUTED)
+           ha='right', va='top', fontsize=7, color=labstyle.MUTED)
     if amp:
         cyc, d = amp
         sw = {w for l in lv for w in expand(l['wells'])}
@@ -218,7 +266,7 @@ def plot(cfg, fit, pts, libs, amp, lv, outdir):
     for b in bars:
         v = b.get_height()
         ax.annotate(f'{v:.0f}' if v >= 10 else f'{v:.2g}', (b.get_x() + b.get_width() / 2, b.get_height()), xytext=(0, 1),
-                    textcoords='offset points', ha='center', va='bottom', fontsize=6)
+                    textcoords='offset points', ha='center', va='bottom', fontsize=7)
     ax.set_xticks(xi); ax.set_xticklabels([r['name'] for r in libs], rotation=45 if len(libs) > 4 else 0,
                                           ha='right' if len(libs) > 4 else 'center')
     labstyle.save(fig, os.path.join(outdir, 'library_quant'), caption=(

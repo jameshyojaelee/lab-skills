@@ -11,7 +11,8 @@ Script: `scripts/cell_count.py`. Example (synthetic, instrument file format): `e
 
 1. **The Countess export folder(s).** Each read is a folder with `<name>.csv` (one row, header starts
    with `Count ID`), `<name>_Cloud.json` (per-object data), images and `.fcs`. Point the script at the
-   folders or a parent folder.
+   folders or a parent folder. A folder with pictures and no Countess CSV stops the run
+   (`EXPECTED_COUNTESS_CSV_NOT_IMAGES`): export the CSV from the Countess, or count the pictures with CytoCount.
 2. **How reads group into replicates:** by default a trailing `_rep1`/`_1`/`-1` is stripped from the
    sample name; otherwise pass `--group-regex` with one capture group.
 3. **Target cells to seed**, if a seeding volume is wanted (`--seed-cells`).
@@ -22,7 +23,7 @@ Script: `scripts/cell_count.py`. Example (synthetic, instrument file format): `e
 python3 scripts/cell_count.py COUNTESS_DIR [--group-regex '(.*)_r\d+'] [--seed-cells 2e5] [--outdir out]
 ```
 
-Outputs: `reads.csv`, `groups.csv`, `summary.json`, `counts.png`, `fluorescence.png`, `brightness.png`.
+Outputs: `reads.csv`, `groups.csv`, `summary.json`, `run.osi.json`, `counts.png`, `fluorescence.png`, `brightness.png`.
 
 ### Raw-image fluorescence recount (recommended for all Countess 3 FL fluorescence data)
 
@@ -45,7 +46,7 @@ python3 scripts/image_recount.py COUNTESS_DIR [COUNTESS_DIR ...] \
   `--bleed-mode linear` / `--bleed-regex`): fits the optical bleed slope via 1D Radon peak-sharpness
   projection along the lower negative ridge (`primary_neg = alpha + beta * bleed`), then applies
   leftmost-mode gating to the residual.
-- Outputs: `recount_reads.csv`, `recount_groups.csv`, `recount_summary.json`,
+- Outputs: `recount_reads.csv`, `recount_groups.csv`, `recount_summary.json`, `run.osi.json`,
   `recount_comparison.{pdf,png,caption.txt}`, `recount_diagnostics.{pdf,png,caption.txt}`.
 
 For a reusable longitudinal plot, run `python3 scripts/cell_count_timecourse.py CONFIG.json`.
@@ -72,7 +73,7 @@ are reported. Intervals cover counted-object sampling, not clumping or gate unce
   not measured. Never report 0% viability from such a read.
 - **Counted cells < 100:** counting error is about 1/sqrt(n); report the CI, not just the %.
 - **Aggregation > 20%:** concentration is underestimated and fluorescence % mixes clumps; compare with
-  the non-clumped value.
+  the non-clumped value. `summary.json` -> `metrics` gives the concentration as a lower bound.
 - **Range:** accurate roughly between 1e5 and 1e7 cells/ml; dilute or concentrate outside it.
 - **Gates:** compare the effective gate across reads; a moved gate changes % positive by itself.
 - **Replicates:** two reads of the same tube should agree within counting error; a larger gap means

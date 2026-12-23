@@ -32,23 +32,35 @@ scripts/link_skills.sh  symlink skills into agent skill folders
 tests/                  tests on synthetic data with known answers
 _shared/CONVENTIONS.md  reporting rules all skills follow
 _shared/FIGURES.md      figure rules; _shared/labstyle.py implements and checks them
+_shared/osi_run.py      writes the run records: local summary and run.osi.json (OSI envelope.v1)
+lab_skills/             makes the scripts importable and installable; no analysis code
 config/                 how private destinations are configured (example only)
 ```
 
 ## Setup
 
 ```
-pip install -r requirements.txt
-python3 tests/test_skills.py        # or: python3 -m pytest -q tests
+uv sync                             # Python 3.9 or newer; exact versions from uv.lock
+uv run pytest -q
 ```
+
+Without uv: `pip install .` in a virtual environment, then `lab-skills gel_quant config.yaml` or
+`from lab_skills import gel_quant`. The scripts also run directly by path, as below, with any Python that has the
+packages. `requirements.txt` is the pinned, hashed export of `uv.lock`; after changing dependencies run
+`uv lock && uv export --no-dev --no-emit-project --format requirements-txt -o requirements.txt`.
 
 ## Use from agents
 
 Link each skill into the tools' skill folders so every tool reads this one copy:
 
 ```
-scripts/link_skills.sh            # ~/.claude/skills, ~/.codex/skills, ~/.agents/skills
+scripts/link_skills.sh            # default folders
+scripts/link_skills.sh DIR ...    # or only these
 ```
+
+Always linked: Claude Code (`$CLAUDE_CONFIG_DIR/skills`, else `~/.claude/skills`), Codex (`~/.codex/skills`) and
+`~/.agents/skills`. Linked when the client's folder exists: Cursor (`~/.cursor/skills`), Gemini CLI
+(`~/.gemini/skills`), Antigravity (`~/.gemini/config/skills`) and VS Code with Copilot (`~/.copilot/skills`).
 
 Agents without skill support: point them at `AGENTS.md`.
 
@@ -67,3 +79,7 @@ python3 skills/qpcr-quant/scripts/qpcr_quant.py /path/to/run/config.yaml --expor
 After a new experiment: add lessons to `references/lessons.md`, add a worked example under
 `examples/` with its expected output, and extend `tests/`. Keep experiment-specific values in
 configs kept outside this repo; examples here use generic or synthetic data.
+
+## License
+
+MIT, see [`LICENSE`](LICENSE).

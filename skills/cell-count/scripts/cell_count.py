@@ -11,11 +11,18 @@ a parent folder (searched recursively), or a CSV file. Every CSV whose header st
   (default: the sample name with a trailing _rep<N>/_<N>/-<N> removed).
 --seed-cells N: also report the µl of suspension that holds N live cells.
 
-Outputs: reads.csv, groups.csv, summary.json, counts.png, fluorescence.png (if any fluorescence),
+Outputs: reads.csv, groups.csv, summary.json, run.osi.json, counts.png, fluorescence.png (if any fluorescence),
 brightness.png (if Cloud.json present).
 """
 import argparse, csv, glob, json, math, os, re, sys
 import numpy as np
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), '..', '..', '..', '_shared'))
+import labstyle
+import osi_run
+from osi_run import SkillError
+
+IMAGES = ('.tif', '.tiff', '.png', '.jpg', '.jpeg', '.bmp', '.czi', '.nd2', '.lif', '.svs')
 
 
 def wilson(k, n, z=1.96):
@@ -35,9 +42,12 @@ def fnum(v):
 
 
 def find_csvs(paths):
+    """Every Countess CSV under the paths. A folder with images and no Countess CSV stops the run: skipping it would
+    drop a sample without saying so. Earlier output folders of these scripts are skipped."""
     out = []
-    for p in paths:
+    for i, p in enumerate(paths, start=1):
         cands = [p] if os.path.isfile(p) else glob.glob(os.path.join(p, '**', '*.csv'), recursive=True)
+        before = len(out)
         for c in cands:
             try:
                 with open(c, newline='', encoding='utf-8-sig') as fh:
@@ -45,7 +55,18 @@ def find_csvs(paths):
                         out.append(c)
             except UnicodeDecodeError:
                 pass
+        if os.path.isdir(p) and len(out) == before:
+            files = [f for _, _, names in os.walk(p) for f in names]
+            n = sum(f.lower().endswith(IMAGES) for f in files)
+            if n and not {'reads.csv', 'recount_reads.csv'} & set(files):
+                raise not_images(f'input {i} of {len(paths)} ("{os.path.basename(os.path.abspath(p))}") holds {n} image(s) and no Countess CSV')
     return sorted(set(out))
+
+
+def not_images(what):
+    return SkillError('EXPECTED_COUNTESS_CSV_NOT_IMAGES', f'{what}. This script reads Countess CSV exports (header starting '
+                      'with "Count ID") and does not count cells in pictures. Export the CSV from the Countess, or count '
+                      'the images with CytoCount.')
 
 
 def cloud(csv_path):
@@ -118,6 +139,59 @@ def read_one(path, default_group):
     return recs
 
 
+def limits(r, base):
+    """A concentration as (value, bound). Clumps and very dense samples are undercounted, so the value is a lower
+    limit; under 1e5 per ml the instrument cannot resolve it, so 1e5 is the upper limit. The range is about all
+    cells in the chamber, so few live cells in a normal sample are still a measurement."""
+    if r['total_per_ml'] < 1e5:
+        return 1e5, '<='
+    return r[base], '>=' if r['total_per_ml'] > 1e7 or r['aggregation_pct'] > 20 else ''
+
+
+def record(rec, recs, groups, seed_cells):
+    """Controls, QC checks and metrics for summary.json and run.osi.json."""
+    for f in dict.fromkeys(r['file'] for r in recs):
+        rec.input(f)
+        if os.path.exists(f[:-4] + '_Cloud.json'):
+            rec.input(f[:-4] + '_Cloud.json')
+    fluor = any('cube1_pct' in r or 'cube2_pct' in r for r in recs)
+    rec.control('viability_stain', all(r['viability_measured'] for r in recs))
+    if fluor:
+        rec.control('non_fluorescent_control', False)       # the export cannot show whether one was read
+    by = {}
+    for r in recs:
+        name = f"read {r['count_id']} {r['sample']}"
+        by.setdefault(r['group'], []).append(r)
+        n = r['total_counted']
+        rec.check('cells_counted', 'pass' if n >= 100 else 'flagged', sample=name, detail='at least 100')
+        rec.check('aggregation', 'missing_evidence' if r['aggregation_pct'] != r['aggregation_pct']
+                  else 'pass' if r['aggregation_pct'] <= 20 else 'flagged', sample=name, detail='at most 20%')
+        rec.check('concentration_range', 'pass' if 1e5 <= r['total_per_ml'] <= 1e7 else 'flagged', sample=name, detail='1e5 to 1e7 per ml')
+        if 'json_pos' in r and 'cube1_counted' in r:
+            rec.check('csv_matches_cloud_json', 'pass' if r['json_pos'] == r['cube1_counted'] else 'flagged', sample=name)
+        stain = () if r['viability_measured'] else ['a viability stain']
+        for key, metric in (('total_per_ml', 'total_concentration'), ('live_per_ml', 'live_concentration')):
+            v, op = limits(r, key)
+            rec.metric(metric, v, '/mL', sample=name, bound=op, missing=stain if key == 'live_per_ml' else ())
+        rec.metric('viability', r['viability_pct'], '%', sample=name, denominator=n, missing=stain)
+        for cube in ('cube1', 'cube2'):
+            if f'{cube}_pct' in r:
+                rec.metric(f'fluorescent_objects_{cube}', r[f'{cube}_pct'], '%', sample=name, denominator=n)
+    for g in groups:
+        name, rr = f"group {g['group']}", by[g['group']]
+        if 'cube1_pooled_pct' in g:
+            rec.metric('fluorescent_objects_cube1_pooled', g['cube1_pooled_pct'], '%', sample=name,
+                       denominator=sum(r['total_counted'] for r in rr))
+        if seed_cells:
+            base = 'live_per_ml' if g['live_per_ml'] == g['live_per_ml'] else 'total_per_ml'
+            pairs = [limits(r, base) for r in rr if r[base] == r[base]]
+            v, op = osi_run.mean_bound([p[0] for p in pairs], [p[1] for p in pairs])
+            rec.metric('seeding_volume', seed_cells / v * 1000 if v else None, 'uL', sample=name, bound=osi_run.FLIP[op],
+                       claim='estimate', missing=['reads inside the accurate range'] if op == '~' else ())
+    rec.table('reads.csv')
+    rec.table('groups.csv', 'grouped')
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('paths', nargs='+'); ap.add_argument('--group-regex'); ap.add_argument('--seed-cells', type=float)
@@ -136,8 +210,12 @@ def run(paths, group_regex=None, seed_cells=None, outdir='cell_count_out', plots
     for c in find_csvs(paths):
         recs += read_one(c, grp)
     if not recs:
-        raise SystemExit('no Countess CSV (header starting with "Count ID") found')
+        if any(p.lower().endswith(IMAGES) for p in paths):
+            raise not_images('the inputs are image files')
+        raise SkillError('NOT_FOUND', 'no Countess CSV (header starting with "Count ID") found. CSV files from other '
+                         'programs, CytoCount included, have different columns and are not read here.')
     recs.sort(key=lambda r: (r['time'] or '', str(r['count_id'])))
+    rec = osi_run.Run('cell_count', outdir)
     os.makedirs(outdir, exist_ok=True)
     warn = []
     for r in recs:
@@ -178,10 +256,10 @@ def run(paths, group_regex=None, seed_cells=None, outdir='cell_count_out', plots
         groups.append(row)
     with open(os.path.join(outdir, 'groups.csv'), 'w', newline='') as fh:
         w = csv.DictWriter(fh, fieldnames=list(dict.fromkeys(k for g in groups for k in g))); w.writeheader(); w.writerows(groups)
-    json.dump(dict(n_reads=len(recs), groups=groups, warnings=warn, seed_cells=seed_cells),
-              open(os.path.join(outdir, 'summary.json'), 'w'), indent=1, default=float)
+    record(rec, recs, groups, seed_cells)
     if plots:
         plot(recs, outdir)
+    rec.write(dict(n_reads=len(recs), groups=groups, warnings=warn, seed_cells=seed_cells))
     if verbose:
         for g in groups:
             fl = f"  {g.get('cube1_pooled_pct', float('nan')):.1f}% fluor (95% CI {g.get('cube1_pooled_ci_lo', float('nan')):.1f}-{g.get('cube1_pooled_ci_hi', float('nan')):.1f})" if 'cube1_pooled_pct' in g else ''
@@ -191,10 +269,6 @@ def run(paths, group_regex=None, seed_cells=None, outdir='cell_count_out', plots
         for x in warn:
             print('WARNING', x)
     return recs, groups, warn
-
-
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), '..', '..', '..', '_shared'))
-import labstyle
 
 
 def plot(recs, outdir):
@@ -243,7 +317,7 @@ def plot(recs, outdir):
             a.hist(b[~f], bins=bins, color=labstyle.STAGES[2]); a.hist(b[f], bins=bins, color=labstyle.STAGES[0])
             if r.get('effective_gate'):
                 a.axvline(r['effective_gate'], color=labstyle.INK, lw=0.6, ls=(0, (3, 2)))
-            a.set_title(r['sample'], fontsize=6, pad=1)
+            a.set_title(r['sample'], fontsize=7, pad=1)
             a.set_yticks([]); a.spines['left'].set_visible(False)
             if a is not ax[-1]:
                 a.tick_params(axis='x', which='both', bottom=False, labelbottom=False)

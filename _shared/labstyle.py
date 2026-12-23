@@ -13,20 +13,29 @@ save() writes <stem>.pdf (vector master, editable text) and <stem>.png (preview 
 writes the caption to <stem>.caption.txt, and runs check(). Problems are printed; with
 strict=True (or LABSTYLE_STRICT=1) they raise.
 """
+import itertools
+import math
 import os
 import textwrap
 
 import matplotlib
 matplotlib.use('Agg')
 import matplotlib.pyplot as plt
+import numpy as np
+from matplotlib import colors as mcolors, font_manager
 from matplotlib.text import Text
 
 # ---------------------------------------------------------------- palette
 # Stage / magnitude family (dark = furthest along / most). Same meaning in every figure.
 STAGES = ['#0b3d91', '#2a78d6', '#8fb8ea', '#cfe0f6']
-# Categorical, fixed order. Assign by entity, never by rank; a filter must not repaint survivors.
-COLORS = ['#2a78d6', '#eb6834', '#1b9e77', '#7b5ea7', '#6b6b6b']
-BLUE, ORANGE, GREEN, PURPLE, GREY = COLORS
+# The full okabe-ito set, in the order OSI records it.
+OKABE_ITO = ['#E69F00', '#56B4E9', '#009E73', '#F0E442', '#0072B2', '#D55E00', '#CC79A7', '#000000']
+# Categorical, fixed order: the six okabe-ito colours FigSmith uses. Every pair passes FIG-004; yellow is
+# left out because it is too close to orange for deuteranopes. Assign by entity, never by rank; a filter
+# must not repaint survivors.
+COLORS = ['#0072B2', '#E69F00', '#009E73', '#CC79A7', '#56B4E9', '#D55E00']
+BLUE, ORANGE, GREEN, PURPLE, SKY, VERMILION = COLORS
+GREY = '#6b6b6b'             # neutral: no-signal points, fit lines
 INK, MUTED, RULE = '#222222', '#666666', '#dddddd'
 TARGET = '#888888'           # reference / target lines (dashed)
 
@@ -39,15 +48,26 @@ SIZES = {
     'image':  (3.5, 3.0),    # gel / micrograph with labels
 }
 MAX_W, MAX_H = 7.2, 9.0
-MIN_FONT = 6.0
+MIN_FONT = 7.0
+MIN_DELTA_E = 12.0           # FIG-004: smallest CIEDE2000 between two colours, protan and deutan
+FONTS = ['Arimo', 'Arial', 'Helvetica', 'Liberation Sans', 'DejaVu Sans']   # same widths except DejaVu
+SYMBOLS = ['STIX Two Math', 'DejaVu Sans']                                  # glyphs the text font lacks
+
+
+def _families():
+    installed = {f.name for f in font_manager.fontManager.ttflist}
+    text = next(f for f in FONTS if f in installed or f == 'DejaVu Sans')
+    return text, list(dict.fromkeys([text] + [f for f in SYMBOLS if f in installed]))
 
 
 def setup():
+    text, families = _families()
     plt.rcParams.update({
-        'font.family': 'sans-serif',
-        'font.sans-serif': ['Arial', 'Helvetica', 'Liberation Sans', 'DejaVu Sans'],
+        'font.family': families,
+        'mathtext.fontset': 'custom', 'mathtext.rm': text, 'mathtext.it': f'{text}:italic',
+        'mathtext.bf': f'{text}:bold', 'mathtext.fallback': 'stix',
         'font.size': 7, 'axes.titlesize': 8, 'axes.labelsize': 7,
-        'xtick.labelsize': 6.5, 'ytick.labelsize': 6.5, 'legend.fontsize': 6.5,
+        'xtick.labelsize': 7, 'ytick.labelsize': 7, 'legend.fontsize': 7,
         'axes.titleweight': 'normal', 'axes.titlelocation': 'left',
         'axes.spines.top': False, 'axes.spines.right': False,
         'axes.linewidth': 0.6, 'xtick.major.width': 0.6, 'ytick.major.width': 0.6,
@@ -82,14 +102,14 @@ def empty(ax, msg='not in export'):
     """Mark a panel whose data is missing instead of drawing blank axes."""
     ax.set_xticks([]); ax.set_yticks([])
     [sp.set_visible(False) for sp in ax.spines.values()]
-    ax.text(0.5, 0.5, msg, transform=ax.transAxes, ha='center', va='center', fontsize=6.5, color=MUTED)
+    ax.text(0.5, 0.5, msg, transform=ax.transAxes, ha='center', va='center', fontsize=7, color=MUTED)
 
 
 def target_line(ax, y, label=None):
     ax.axhline(y, ls=(0, (3, 2)), lw=0.7, color=TARGET, zorder=0)
     if label:
         ax.annotate(label, (1, y), xycoords=('axes fraction', 'data'), xytext=(0, 2), textcoords='offset points',
-                    ha='right', va='bottom', fontsize=6, color=MUTED)
+                    ha='right', va='bottom', fontsize=7, color=MUTED)
 
 
 def bar_labels(ax, bars, fmt='{:.0f}', prefix=None, inside=True):
@@ -102,9 +122,10 @@ def bar_labels(ax, bars, fmt='{:.0f}', prefix=None, inside=True):
         txt = (prefix[i] if prefix else '') + fmt.format(v)
         x = b.get_x() + b.get_width() / 2
         if inside and v > 0.12 * ymax:
-            ax.text(x, v - 0.02 * ymax, txt, ha='center', va='top', fontsize=6, color='white', fontweight='bold')
+            ax.text(x, v - 0.02 * ymax, txt, ha='center', va='top', fontsize=7, fontweight='bold',
+                    color='white' if np.dot(mcolors.to_rgb(b.get_facecolor()), (0.3, 0.59, 0.11)) < 0.6 else INK)
         else:
-            ax.text(x, v + 0.01 * ymax, txt, ha='center', va='bottom', fontsize=6, color=INK)
+            ax.text(x, v + 0.01 * ymax, txt, ha='center', va='bottom', fontsize=7, color=INK)
 
 
 def group_axis(ax, positions, labels, groups, y=-0.16):
@@ -115,6 +136,62 @@ def group_axis(ax, positions, labels, groups, y=-0.16):
     for lab, xs in groups:
         ax.text(sum(xs) / len(xs), y, lab, transform=ax.get_xaxis_transform(), ha='center', va='top',
                 fontsize=7, fontweight='bold')
+
+
+# ---------------------------------------------------------------- colour vision (same math as FigSmith FIG-004)
+_CVD = {'protan': [[0.152286, 1.052583, -0.204868], [0.114503, 0.786281, 0.099216], [-0.003882, -0.048116, 1.051998]],
+        'deutan': [[0.367322, 0.860646, -0.227968], [0.280085, 0.672501, 0.047413], [-0.011820, 0.042940, 0.968881]]}
+_XYZ = [[0.4124564, 0.3575761, 0.1804375], [0.2126729, 0.7151522, 0.0721750], [0.0193339, 0.1191920, 0.9503041]]
+
+
+def _lab(color, mode):
+    c = np.array(mcolors.to_rgb(color))
+    lin = np.where(c <= 0.04045, c / 12.92, ((c + 0.055) / 1.055) ** 2.4)
+    t = np.array(_XYZ) @ np.clip(np.array(_CVD[mode]) @ lin, 0, 1) / [0.95047, 1.0, 1.08883]
+    d = 6 / 29
+    f = np.where(t > d ** 3, np.cbrt(t), t / (3 * d * d) + 4 / 29)
+    return 116 * f[1] - 16, 500 * (f[0] - f[1]), 200 * (f[1] - f[2])
+
+
+def ciede2000(lab1, lab2):
+    """CIEDE2000 colour difference, unit weights (Sharma, Wu and Dalal 2005)."""
+    (l1, a1, b1), (l2, a2, b2) = lab1, lab2
+    c7 = ((math.hypot(a1, b1) + math.hypot(a2, b2)) / 2) ** 7
+    g = 1.5 - 0.5 * math.sqrt(c7 / (c7 + 25 ** 7))
+    a1, a2 = a1 * g, a2 * g
+    c1, c2 = math.hypot(a1, b1), math.hypot(a2, b2)
+    h1, h2 = math.degrees(math.atan2(b1, a1)) % 360, math.degrees(math.atan2(b2, a2)) % 360
+    grey = c1 * c2 == 0
+    dh = 0 if grey else (h2 - h1 + 180) % 360 - 180
+    hue = math.radians(h1 + h2 if grey else (h1 + dh / 2) % 360)
+    dl, dc, dhh = l2 - l1, c2 - c1, 2 * math.sqrt(c1 * c2) * math.sin(math.radians(dh / 2))
+    lm, cm = (l1 + l2) / 2 - 50, (c1 + c2) / 2
+    t = (1 - 0.17 * math.cos(hue - math.radians(30)) + 0.24 * math.cos(2 * hue)
+         + 0.32 * math.cos(3 * hue + math.radians(6)) - 0.20 * math.cos(4 * hue - math.radians(63)))
+    sl, sc, sh = 1 + 0.015 * lm ** 2 / math.sqrt(20 + lm ** 2), 1 + 0.045 * cm, 1 + 0.015 * cm * t
+    turn = math.radians(60 * math.exp(-((math.degrees(hue) - 275) / 25) ** 2))
+    rt = -math.sin(turn) * 2 * math.sqrt(cm ** 7 / (cm ** 7 + 25 ** 7))
+    return math.sqrt((dl / sl) ** 2 + (dc / sc) ** 2 + (dhh / sh) ** 2 + rt * (dc / sc) * (dhh / sh))
+
+
+def cvd_conflicts(colors):
+    """Pairs of different colours that a protan or deutan reader cannot tell apart: [(a, b, delta E)]."""
+    out = []
+    for a, b in itertools.combinations(dict.fromkeys(mcolors.to_hex(c) for c in colors), 2):
+        de = min(ciede2000(_lab(a, m), _lab(b, m)) for m in _CVD)
+        if de < MIN_DELTA_E:
+            out.append((a, b, round(de, 1)))
+    return out
+
+
+def _legend_colors(legend):
+    out = []
+    for h in getattr(legend, 'legend_handles', None) or getattr(legend, 'legendHandles', []):
+        c = h.get_color() if hasattr(h, 'get_color') else h.get_facecolor()
+        c = mcolors.to_rgba_array(c)
+        if len(c) and c[0][3] > 0:
+            out.append(c[0][:3])
+    return out
 
 
 # ---------------------------------------------------------------- checks
@@ -157,7 +234,6 @@ def check(fig):
             issues.append(f'caption-like text inside the figure ("{t.get_text()[:40]}..."); put it in the caption')
     if fig._suptitle is not None and fig._suptitle.get_text().strip() and len(fig.axes) == 1:
         issues.append('figure-wide title on a single panel; use the axis title or the caption')
-    import math
     boxes = [(t, t.get_window_extent(r).expanded(0.98, 0.9)) for t in texts]
     for i in range(len(boxes)):
         for j in range(i + 1, len(boxes)):
@@ -205,7 +281,24 @@ def check(fig):
     n_legend_entries = sum(len(ax.get_legend().get_texts()) for ax in fig.axes if ax.get_legend())
     if n_legend_entries > 6:
         issues.append(f'{n_legend_entries} legend entries; split the figure or label directly')
+    for ax in fig.axes:
+        if ax.get_legend():
+            issues += [f'legend colours {a} and {b} look alike to colour-blind readers (delta E {de} < {MIN_DELTA_E:g})'
+                       for a, b, de in cvd_conflicts(_legend_colors(ax.get_legend()))]
     return sorted(set(issues))
+
+
+_SAVED = {}      # absolute stem -> record, for the run summary (osi_run.py)
+
+
+def saved(outdir):
+    """Records of the figures saved into outdir since forget(outdir)."""
+    return [r for stem, r in _SAVED.items() if os.path.dirname(stem) == os.path.abspath(outdir)]
+
+
+def forget(outdir):
+    for stem in [s for s in _SAVED if os.path.dirname(s) == os.path.abspath(outdir)]:
+        del _SAVED[stem]
 
 
 def save(fig, stem, caption=None, png=True, strict=None, quiet=False):
@@ -227,5 +320,9 @@ def save(fig, stem, caption=None, png=True, strict=None, quiet=False):
         with open(stem + '.caption.txt', 'w') as fh:
             fh.write(textwrap.dedent(caption).strip() + '\n')
     plt.close(fig)
+    name = os.path.basename(stem)
+    _SAVED[os.path.abspath(stem)] = dict(pdf=name + '.pdf', png=name + '.png' if png else None,
+                                         captionFile=name + '.caption.txt' if caption else None,
+                                         styleAudit=dict(status='flagged' if issues else 'pass', issues=issues))
     return issues
 

@@ -68,9 +68,9 @@ def write(run_dir):
             w.writerow([f'{c[i]:.4g}' for c in cols.values()])
     with open(os.path.join(run_dir, 'sample_sheet.csv'), 'w', newline='') as fh:
         w = csv.writer(fh)
-        w.writerow(['Well', 'Sample_Name', 'Group', 'Sample_Type'])
+        w.writerow(['Well', 'Sample_Name', 'Group', 'Sample_Type', 'Confirmed'])
         for i, well in enumerate(SAMPLES):
-            w.writerow([well, f'Library {i + 1}', 'Libraries', 'sample'])
+            w.writerow([well, f'Library {i + 1}', 'Libraries', 'sample', 'yes'])
     return SAMPLES
 
 

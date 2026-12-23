@@ -11,13 +11,20 @@ RUN_DIR holds the per-well CSV export from TapeStation Analysis software:
   *_runProperties.csv        optional (assay, date)
 Agilent writes these in cp1252 (the pg/µl header has a micro sign).
 
-Sample sheet (optional, recommended): Well,Sample_Name[,anything else]. The export carries no
-sample names, so the sheet is the only record of which lane is which. --draft-sheet writes one.
+Sample sheet: Well,Sample_Name,Confirmed[,anything else]. The export carries no sample names, so the
+sheet is the only record of which lane is which. --draft-sheet writes one to fill in. Results carry
+sample names only when every lane has a name and Confirmed = yes; otherwise they stay per well
+(attribution_status: exploratory_well_only).
 
-Outputs: qc_table.csv, qc.json, electropherograms.png, gel_labeled.png.
+Outputs: qc_table.csv, qc.json, run.osi.json, electropherograms.png, gel_labeled.png.
 """
-import argparse, csv, json, os, re, sys
+import argparse, csv, os, re, sys
 import numpy as np
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), '..', '..', '..', '_shared'))
+import labstyle
+import osi_run
+from osi_run import SkillError
 
 LADDER_WORDS = ('ladder',)
 
@@ -113,11 +120,42 @@ def read_trace(run_dir):
     return {w: data[:, i] for i, w in enumerate(wells)}
 
 
-def read_sheet(path):
-    if not path or not os.path.exists(path):
+def norm_well(w):
+    m = re.fullmatch(r'([A-H])0*(\d+)', str(w or '').strip().upper())
+    return m.group(1) + m.group(2) if m else str(w or '').strip()
+
+
+def read_sheet(path, required=False):
+    if not os.path.exists(path):
+        if required:
+            raise SkillError('NOT_FOUND', f'sample sheet {os.path.basename(path)} not found')
         return {}
     with open(path, newline='', encoding='utf-8-sig') as fh:
-        return {r['Well'].strip(): r for r in csv.DictReader(fh)}
+        rd = csv.DictReader(fh)
+        gone = {'Well', 'Sample_Name'} - set(rd.fieldnames or [])
+        if gone:
+            raise SkillError('INVALID_ARGUMENT', f'sample sheet: missing column(s) {", ".join(sorted(gone))}')
+        out = {}
+        for r in rd:
+            w = norm_well(r['Well'])
+            if not w:
+                continue
+            if w in out:
+                raise SkillError('INVALID_ARGUMENT', f'sample sheet: well {w} is listed twice')
+            out[w] = r
+    return out
+
+
+def attribution(sheet, wells, run_wells):
+    """Sample names are used only if a person has confirmed the sheet and it covers every lane."""
+    text = lambda w, k: ((sheet.get(w) or {}).get(k) or '').strip()
+    blank = [w for w in wells if not text(w, 'Sample_Name')]
+    open_ = [w for w in wells if text(w, 'Confirmed').lower() not in ('yes', 'y', 'true', '1')]
+    extra = [w for w in sheet if w not in run_wells]
+    why = ('no sample sheet' if not sheet else f'no sample name for {", ".join(blank)}' if blank
+           else f'Confirmed is not yes for {", ".join(open_)}' if open_
+           else f'the sheet lists wells that are not in the run: {", ".join(extra)}' if extra else None)
+    return ('exploratory_well_only', why) if why else ('sample_sheet_confirmed', None)
 
 
 # ------------------------------------------------------------------ sizing
@@ -202,10 +240,6 @@ def lane_qc(well, info, regs, region, below):
 
 
 # ------------------------------------------------------------------ figures (rules: _shared/FIGURES.md)
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), '..', '..', '..', '_shared'))
-import labstyle
-
-
 def plot_traces(trace, axes, wells, labels, stem):
     n = len(wells)
     fig, ax = labstyle.figure('single', nrows=n, size=(3.5, min(0.62 * n + 0.6, 9)), sharex=True)
@@ -217,7 +251,7 @@ def plot_traces(trace, axes, wells, labels, stem):
             inner = np.isfinite(x) & (x > 35) & (x < 1100)
             if inner.any() and trace[w][inner].max() > 0:
                 a.set_ylim(0, trace[w][inner].max() * 1.25)   # markers can run off the top
-        a.set_title(labels.get(w, w), fontsize=6, pad=1)
+        a.set_title(labels.get(w, w), fontsize=7, pad=1)
         a.set_yticks([]); a.spines['left'].set_visible(False)
         if a is not ax[-1]:
             a.tick_params(axis='x', which='both', bottom=False, labelbottom=False)
@@ -262,9 +296,35 @@ def plot_gel(trace, axes, wells, labels, groups, stem):
         if idx:
             ax.plot([min(idx) - 0.4, max(idx) + 0.4], [1.03, 1.03], color=labstyle.INK, lw=0.6, clip_on=False,
                     transform=ax.get_xaxis_transform())
-            ax.text(np.mean(idx), 1.05, g['label'], ha='center', va='bottom', fontsize=6.5, transform=ax.get_xaxis_transform())
+            ax.text(np.mean(idx), 1.05, g['label'], ha='center', va='bottom', fontsize=7, transform=ax.get_xaxis_transform())
     labstyle.save(fig, stem, caption='Pseudo-gel rendered from the TapeStation traces on the ladder size scale; one '
                   'intensity scale for all lanes (set by the brightest sample band, square-root contrast).')
+
+
+# ------------------------------------------------------------------ run record
+def record(rec, recs, peaks, sheet, confirmed, below):
+    """Controls, QC checks and metrics for qc.json and run.osi.json."""
+    rec.control('ladder', any(is_ladder(w, i['desc']) for w, i in peaks.items()))
+    types = {(s.get('Sample_Type') or '').strip().lower() for s in sheet.values()} if confirmed else set()
+    rec.control('no_template_control', bool(types & {'ntc', 'blank', 'negative', 'negative control'}))
+    rec.check('sample_attribution', 'pass' if confirmed else 'missing_evidence')
+    for r in recs:
+        w = r['well']
+        who = f"{w} {r['sample']}" if confirmed else w
+        peak_ok = any(p['size_bp'] == r['main_peak_bp'] and 'outside' not in p['comment'].lower() for p in peaks[w]['peaks'])
+        rec.check('sample_peak', 'pass' if r['main_peak_bp'] and peak_ok else 'flagged', sample=who)
+        pct = r['region_pct_total']
+        rec.check('region_share', 'missing_evidence' if pct is None else 'pass' if pct >= 50 else 'flagged', sample=who)
+        empty = r['main_peak_bp'] is None           # no peaks to take a share of: 0% would read as clean
+        rec.check('small_fragments', 'missing_evidence' if empty else 'pass' if r['pct_area_below'] < 5 else 'flagged', sample=who, detail=f'below {below:g} bp')
+        rec.metric('main_peak_size', r['main_peak_bp'], '{bp}', sample=who,
+                   missing=() if peak_ok else ['a peak inside the sizing range'])
+        gone = ['the region in the instrument export'] if r['region_avg_bp'] is None else ()
+        rec.metric('region_mean_size', r['region_avg_bp'], '{bp}', sample=who, missing=gone)
+        rec.metric('region_molarity', r['region_molarity_nM'], 'nmol/L', sample=who, missing=gone)
+        rec.metric('region_share', pct, '%', sample=who, missing=gone)
+        rec.metric('area_below_cutoff', r['pct_area_below'], '%', sample=who, missing=['a sample peak'] if empty else ())
+    rec.table('qc_table.csv', 'grouped')
 
 
 # ------------------------------------------------------------------ main
@@ -272,27 +332,41 @@ def run(run_dir, sheet=None, region=(300, 600), below=200, outdir=None, plots=Tr
     peaks = read_peaks(run_dir)
     regs = read_regions(run_dir)
     props = read_props(run_dir)
-    sh = read_sheet(sheet or os.path.join(run_dir, 'sample_sheet.csv'))
     outdir = outdir or os.path.join(run_dir, 'tapestation_qc')
-    os.makedirs(outdir, exist_ok=True)
     wells = sorted((w for w, i in peaks.items() if not is_ladder(w, i['desc'])), key=well_key)
+    sh = read_sheet(sheet or os.path.join(run_dir, 'sample_sheet.csv'), required=bool(sheet))
+    spelling = {norm_well(w): w for w in peaks}         # the sheet may say A01 or a1 for the run's A1
+    sh = {spelling.get(w, w): r for w, r in sh.items()}
+    status, why = attribution(sh, wells, peaks)
+    confirmed = status == 'sample_sheet_confirmed'
+    if not confirmed:
+        sh = {}             # nothing from an unconfirmed sheet reaches a table, a label or a gel bracket
+    rec_ = osi_run.Run('tapestation_qc', outdir)
+    os.makedirs(outdir, exist_ok=True)
+    for suffix in ('_compactPeakTable.csv', '_compactRegionTable.csv', '_Electropherogram.csv'):
+        if find(run_dir, suffix, required=False):
+            rec_.input(find(run_dir, suffix))
     recs, warns = [], []
     for w in wells:
         rec, wn = lane_qc(w, peaks[w], regs.get(w), region, below)
         s = sh.get(w, {})
-        rec = dict(sample=s.get('Sample_Name', '') or peaks[w]['desc'], **rec)
+        rec = dict(sample=(s.get('Sample_Name') or '').strip(), **rec, attribution_status=status)
+        if peaks[w]['desc'] and not confirmed:
+            rec['instrument_description'] = peaks[w]['desc']        # as typed at the instrument, not a sample name
         for k, v in s.items():
-            if k not in ('Well', 'Sample_Name') and k:
+            if k not in ('Well', 'Sample_Name', 'Confirmed') and k:
                 rec[k] = v
         recs.append(rec); warns += wn
     with open(os.path.join(outdir, 'qc_table.csv'), 'w', newline='') as fh:
         keys = list(dict.fromkeys(k for r in recs for k in r))
         w_ = csv.DictWriter(fh, fieldnames=keys); w_.writeheader(); w_.writerows(recs)
-    out = dict(run_dir=run_dir, assay=props.get('Assay'), run_end=props.get('Run End Date'),
+    out = dict(run_dir=os.path.basename(os.path.abspath(run_dir)), assay=props.get('Assay'), run_end=props.get('Run End Date'),
                software=props.get('Analysis Software Version'), region=list(region), below_bp=below,
-               samples=recs, warnings=warns, sample_sheet=bool(sh))
-    if not sh:
-        out['warnings'].insert(0, 'no sample sheet: lanes are identified by well only')
+               samples=recs, warnings=warns, sample_sheet=confirmed,
+               attribution_status=status, attribution_reason=why)
+    if not confirmed:
+        out['warnings'].insert(0, f'lanes are identified by well only ({why}); do not assign numbers to samples')
+    record(rec_, recs, peaks, sh, confirmed, below)
     trace = read_trace(run_dir)
     axes = size_axis(trace, peaks) if trace else None
     if trace and axes:
@@ -307,7 +381,6 @@ def run(run_dir, sheet=None, region=(300, 600), below=200, outdir=None, plots=Tr
                 if ok.any():
                     chk[w] = dict(table_bp=want, trace_bp=float(x[ok][np.argmax(y[ok])]))
         out['size_check'] = chk
-    json.dump(out, open(os.path.join(outdir, 'qc.json'), 'w'), indent=1, default=str)
     if plots and trace:
         labels = {w: (sh.get(w, {}).get('Sample_Name') or w) for w in trace}
         lad = [w for w in trace if is_ladder(w, peaks.get(w, {}).get('desc', ''))]
@@ -319,6 +392,7 @@ def run(run_dir, sheet=None, region=(300, 600), below=200, outdir=None, plots=Tr
                 if g:
                     groups.append(dict(label=g, wells=[w for w, s in sh.items() if s.get('Group') == g]))
         plot_gel(trace, axes, order, {**labels, **{l: 'Ladder' for l in lad}}, groups, os.path.join(outdir, 'gel_labeled'))
+    rec_.write(out, 'qc.json')
     return out
 
 
@@ -329,10 +403,11 @@ def draft_sheet(run_dir):
     peaks = read_peaks(run_dir)
     wells = sorted((w for w, i in peaks.items() if not is_ladder(w, i['desc'])), key=well_key)
     with open(p, 'w', newline='') as fh:
-        w = csv.writer(fh); w.writerow(['Well', 'Sample_Name', 'Group', 'Sample_Type'])
+        w = csv.writer(fh); w.writerow(['Well', 'Sample_Name', 'Group', 'Sample_Type', 'Confirmed'])
         for x in wells:
-            w.writerow([x, peaks[x]['desc'], '', 'sample'])
-    print(f'wrote {p} with {len(wells)} lanes; fill Sample_Name (and Group for gel brackets)')
+            w.writerow([x, peaks[x]['desc'], '', 'sample', ''])
+    print(f'wrote {p} with {len(wells)} lanes; fill Sample_Name (and Group for gel brackets), '
+          'then have the person who ran it set Confirmed to yes')
 
 
 def main():

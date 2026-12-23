@@ -19,7 +19,7 @@ annulus background, and gates positive cells from the data:
     overlapping the right shoulder of the negative peak.
 
 Outputs:
-  recount_reads.csv, recount_groups.csv, recount_summary.json,
+  recount_reads.csv, recount_groups.csv, recount_summary.json, run.osi.json,
   recount_comparison.{pdf,png,caption.txt}, recount_diagnostics.{pdf,png,caption.txt}
 """
 import argparse
@@ -35,10 +35,12 @@ from PIL import Image
 from scipy import ndimage as ndi
 from scipy.signal import find_peaks
 
-SKILL_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..', '..'))
-SHARED_DIR = os.path.join(SKILL_ROOT, '_shared')
-if SHARED_DIR not in sys.path:
-    sys.path.insert(0, SHARED_DIR)
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), '..', '..', '..', '_shared'))
+import labstyle
+import osi_run
+
+
+FLAT_BACKGROUND = 20.0      # a channel image darker than this carries no usable signal
 
 
 def wilson(k, n, z=1.96):
@@ -372,7 +374,7 @@ def measure_read(prefix, channel='CFP', bleed_channel='GFP', bleed_mode='auto',
         warnings.append(f'{sample} (ID {row.get("Count ID")}): low cell count (n={n})')
     if agg_pct > 20.0:
         warnings.append(f'{sample} (ID {row.get("Count ID")}): high aggregation ({agg_pct:.1f}%)')
-    if gbg_pri < 20.0:
+    if gbg_pri < FLAT_BACKGROUND:
         warnings.append(f'{sample} (ID {row.get("Count ID")}): flat/dark {channel} image (bg={gbg_pri:.1f})')
     csv_total = int(float(row.get('Total cells counted') or 0))
     inst_pct_val = round(100.0 * k_inst / n, 2) if n else float('nan')
@@ -482,15 +484,10 @@ def make_plots(reads, groups, diags, outdir, channel='CFP', bleed_channel='GFP',
     import matplotlib
     matplotlib.use('Agg')
     import matplotlib.pyplot as plt
-    import labstyle
 
     labstyle.setup()
-    TEAL = '#1f7a85'
-    BERRY = '#c23b75'
-    ROSE = '#ebb0c9'
-    SLATE = '#5c6675'
-    INK = '#1e242b'
-    GRID = '#e6e9ef'
+    INK, SKY, BLUE, ORANGE = labstyle.INK, labstyle.SKY, labstyle.BLUE, labstyle.ORANGE
+    GREY, GATE = labstyle.GREY, labstyle.VERMILION
 
     # 1. Comparison figure: Instrument vs Hard-gated Recount vs Reflected-mode (dim-inclusive)
     fig, ax = labstyle.figure(size=(min(7.0, max(4.4, 1.15 * len(groups) + 1.2)), 2.75))
@@ -502,9 +499,9 @@ def make_plots(reads, groups, diags, outdir, channel='CFP', bleed_channel='GFP',
     err_lo = [g['recount_pooled_pct'] - g['recount_ci_lo'] for g in groups]
     err_hi = [g['recount_ci_hi'] - g['recount_pooled_pct'] for g in groups]
 
-    ax.bar(x - w, inst_vals, width=w, color='#a9d6db', edgecolor=TEAL, lw=0.6, label='Instrument call')
-    ax.bar(x, rec_vals, width=w, color=BERRY, edgecolor=BERRY, lw=0.6, label=f'Recount ({k_sigma:g} SD)')
-    ax.bar(x + w, refl_vals, width=w, color=ROSE, edgecolor=BERRY, lw=0.6, label='Reflected-mode (incl. dim+)')
+    ax.bar(x - w, inst_vals, width=w, color=SKY, label='Instrument call')
+    ax.bar(x, rec_vals, width=w, color=BLUE, label=f'Recount ({k_sigma:g} SD)')
+    ax.bar(x + w, refl_vals, width=w, color=ORANGE, label='Reflected-mode (incl. dim+)')
     ax.errorbar(x, rec_vals, yerr=[err_lo, err_hi], fmt='none', ecolor=INK, elinewidth=0.8, capsize=2, zorder=5)
 
     for i, g in enumerate(groups):
@@ -519,14 +516,14 @@ def make_plots(reads, groups, diags, outdir, channel='CFP', bleed_channel='GFP',
     ymax = max(inst_vals + rec_vals + refl_vals + [20])
     ax.set_ylim(0, 120 if ymax > 80 else min(108, ymax * 1.25))
     ax.set_yticks([0, 20, 40, 60, 80, 100])
-    ax.yaxis.grid(True, color=GRID, lw=0.4)
+    ax.yaxis.grid(True, color=labstyle.RULE, lw=0.4)
     ax.set_axisbelow(True)
-    ax.legend(frameon=False, loc='upper center', ncol=3, fontsize=6.5)
+    ax.legend(frameon=False, loc='upper center', ncol=3)
     ax.set_title(f'{channel}+ instrument vs raw-image recount', loc='left', fontsize=8)
     cap_comp = (
-        f'Pooled {channel}+ percentage per group comparing Countess instrument calls (light teal), '
-        f'raw-image recounts at {k_sigma:g} robust SD (berry; error bars, Wilson 95% CI), and '
-        f'reflected-mode excess including dim positives overlapping the negative tail (dusty rose). '
+        f'Pooled {channel}+ percentage per group comparing Countess instrument calls (sky blue), '
+        f'raw-image recounts at {k_sigma:g} robust SD (blue; error bars, Wilson 95% CI), and '
+        f'reflected-mode excess including dim positives overlapping the negative tail (orange). '
         f'Open circles mark individual replicate reads.'
     )
     labstyle.save(fig, os.path.join(outdir, 'recount_comparison'), caption=cap_comp, strict=True)
@@ -541,11 +538,11 @@ def make_plots(reads, groups, diags, outdir, channel='CFP', bleed_channel='GFP',
         ax = axes[idx // ncols][idx % ncols]
         if d['use_bleed']:
             neg = ~d['pos']
-            ax.scatter(d['net_bld'][neg], d['net_pri'][neg], s=2.5, alpha=0.35, color=SLATE, rasterized=True)
-            ax.scatter(d['net_bld'][d['pos']], d['net_pri'][d['pos']], s=3.0, alpha=0.45, color=TEAL, rasterized=True)
+            ax.scatter(d['net_bld'][neg], d['net_pri'][neg], s=2.5, alpha=0.35, color=GREY, rasterized=True)
+            ax.scatter(d['net_bld'][d['pos']], d['net_pri'][d['pos']], s=3.0, alpha=0.45, color=BLUE, rasterized=True)
             gx = np.linspace(np.percentile(d['net_bld'], 1), np.percentile(d['net_bld'], 98), 50)
             ax.plot(gx, d['mode'] + d['slope'] * gx, color=INK, lw=0.7, ls='--')
-            ax.plot(gx, d['mode'] + d['slope'] * gx + d['k_sigma'] * d['sd'], color=BERRY, lw=0.9)
+            ax.plot(gx, d['mode'] + d['slope'] * gx + d['k_sigma'] * d['sd'], color=GATE, lw=0.9)
             ax.set_xlabel(f'Net {bleed_channel}')
             ax.set_ylabel(f'Net {channel}')
             ax.set_xlim(np.percentile(d['net_bld'], 0.5) - 1, np.percentile(d['net_bld'], 99) + 2)
@@ -553,26 +550,44 @@ def make_plots(reads, groups, diags, outdir, channel='CFP', bleed_channel='GFP',
         else:
             vals = d['net_pri']
             lo, hi = np.percentile(vals, [0.5, 99.0])
-            ax.hist(vals, bins=np.linspace(lo, hi, 45), color='#a9d6db', edgecolor=TEAL, lw=0.3)
+            ax.hist(vals, bins=np.linspace(lo, hi, 45), color=SKY, edgecolor='white', lw=0.3)
             ax.axvline(d['mode'], color=INK, lw=0.7, ls='--')
-            ax.axvline(d['mode'] + d['k_sigma'] * d['sd'], color=BERRY, lw=0.9)
+            ax.axvline(d['mode'] + d['k_sigma'] * d['sd'], color=GATE, lw=0.9)
             ax.set_xlabel(f'Net {channel}')
             ax.set_ylabel('Cells')
         ax.set_title(
             f"ID {d['count_id']} {d['group']} ({100*d['pos'].mean():.0f}/{d['refl_pct']:.0f}%)",
-            fontsize=6.2, loc='left', pad=3,
+            fontsize=7, loc='left', pad=3,
         )
     for idx in range(n_reads, nrows * ncols):
         axes[idx // ncols][idx % ncols].axis('off')
     fig.tight_layout(pad=0.8)
     cap_diag = (
         f'Per-read raw-image gating diagnostics (titles show {k_sigma:g} SD / reflected-mode %). '
-        f'Single-channel reads show net {channel} histograms (dashed, negative mode; berry, {k_sigma:g} SD gate). '
+        f'Single-channel reads show net {channel} histograms (dashed, negative mode; vermilion, {k_sigma:g} SD gate). '
         f'Bleed-corrected reads show net {channel} vs net {bleed_channel} scatter (dashed, Radon lower-ridge fit; '
-        f'berry, {k_sigma:g} SD gate; teal, positive; slate, negative).'
+        f'vermilion, {k_sigma:g} SD gate; blue, positive; grey, negative).'
     )
     labstyle.save(fig, os.path.join(outdir, 'recount_diagnostics'), caption=cap_diag, strict=True)
     plt.close(fig)
+
+
+def record(rec, reads, groups, flat):
+    """Controls, QC checks and metrics for recount_summary.json and run.osi.json."""
+    rec.control('non_fluorescent_control', False)       # the export cannot show whether one was read
+    for r in reads:
+        name = f"read {r['count_id']} {r['sample']}"
+        rec.check('cells_counted', 'pass' if r['n_objects'] >= 100 else 'flagged', sample=name, detail='at least 100')
+        rec.check('objects_from_instrument', 'pass' if r['object_source'] == 'Cloud.json_BF' else 'flagged', sample=name)
+        rec.check('channel_image_signal', 'flagged' if r['bg_primary'] < flat else 'pass', sample=name)
+    for g in groups:
+        redrawn = any(r['object_source'] != 'Cloud.json_BF' for r in reads if r['group'] == g['group'])
+        # the reflected-mode percentage stays in the CSV: it is an estimate that can be far off when the negative
+        # peak is narrow, and the envelope has no field to say so
+        rec.metric('positive_objects', g['recount_pooled_pct'], '%', sample=f"group {g['group']}", denominator=g['n_objects'],
+                   claim='estimate' if redrawn else 'verified')
+    rec.table('recount_reads.csv')
+    rec.table('recount_groups.csv', 'grouped')
 
 
 def run(paths, channel='CFP', bleed_channel='GFP', bleed_mode='auto', bleed_regex=None,
@@ -604,7 +619,11 @@ def run(paths, channel='CFP', bleed_channel='GFP', bleed_mode='auto', bleed_rege
     diags.sort(key=lambda d: (int(d['count_id']) if str(d['count_id']).isdigit() else 10**9, d['sample']))
     groups = summarize_groups(reads)
 
+    rec = osi_run.Run('cell_image_recount', outdir)
     os.makedirs(outdir, exist_ok=True)
+    for pre in prefixes:
+        for f in (f'{pre}.csv', f'{pre}_Cloud.json', f'{pre}_{channel}.tiff'):
+            rec.input(f)
     with open(os.path.join(outdir, 'recount_reads.csv'), 'w', newline='') as fh:
         w = csv.DictWriter(fh, fieldnames=list(reads[0].keys()))
         w.writeheader()
@@ -616,13 +635,13 @@ def run(paths, channel='CFP', bleed_channel='GFP', bleed_mode='auto', bleed_rege
     summary = dict(
         channel=channel, bleed_channel=bleed_channel, bleed_mode=bleed_mode,
         k_sigma=k_sigma, n_reads=len(reads), warnings=warnings,
-        groups=groups, reads=reads,
+        groups=groups, reads=[{**r, 'source_prefix': os.path.basename(r['source_prefix'])} for r in reads],
     )
-    with open(os.path.join(outdir, 'recount_summary.json'), 'w') as fh:
-        json.dump(summary, fh, indent=2)
+    record(rec, reads, groups, FLAT_BACKGROUND)
 
     if make_plot:
         make_plots(reads, groups, diags, outdir, channel=channel, bleed_channel=bleed_channel, k_sigma=k_sigma)
+    rec.write(summary, 'recount_summary.json')
 
     return reads, groups, warnings
 

@@ -26,7 +26,8 @@ Ask for anything missing. Do not guess lane identities.
 4. **Amount loaded per lane** (e.g. µl bead stock), if amounts per bead are wanted.
 5. **Standards:** lane, species and pmol of each standard.
 6. **Controls on the gel** (no-ligase, no-incoming-oligo, size standards). List what was and was
-   not run; this goes into the report.
+   not run; this goes into the report. Record them in the config (`controls: {present: [], missing: []}`).
+7. **Image scale**, only if a length on the gel is wanted: `um_per_px` in the config. An `.scn` file carries its own.
 
 ## Steps
 
@@ -56,6 +57,9 @@ Ask for anything missing. Do not guess lane identities.
   Their spread (often 15-30% for bead suspensions) is the error on any per-sample amount comparison.
 - **Fit residual.** `summary.json` -> `fit_rms` per lane; a lane much worse than its neighbours
   needs a look (wrong anchor, missing band in the list).
+
+- **Image scale.** `summary.json` has `um_per_px`, or `uncalibrated: true`. A TIFF resolution tag is a print setting and
+  is not used. A config value that disagrees with the `.scn` file stops the run. Ratios and amounts need no scale.
 
 ## Metrics
 

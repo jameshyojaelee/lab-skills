@@ -6,11 +6,10 @@ import numpy as np
 os.environ["LABSTYLE_STRICT"] = "1"   # any figure-rule violation fails the test
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-for p in ('skills/gel-quant/scripts', 'skills/qpcr-quant/scripts', 'skills/tapestation-qc/scripts',
-          'skills/cell-count/scripts', 'skills/library-quant/scripts', 'tests'):
-    sys.path.insert(0, os.path.join(ROOT, p))
-import gel_quant, qpcr_quant, tapestation_qc, cell_count, library_quant
+sys.path.insert(0, ROOT)              # so the tests also run without installing the package
+from lab_skills import gel_quant, qpcr_quant, tapestation_qc, cell_count, library_quant
 import synthetic_gel, synthetic_qpcr, synthetic_tapestation, synthetic_countess, synthetic_cfx
+import osi_check
 
 
 def test_gel_synthetic():
@@ -127,6 +126,8 @@ def test_countess_timecourse_config():
         assert rows[1]['read_role'] == 'repeat'
         assert abs(rows[0]['hours_post_start'] - (10 + 0.123456 / 3600)) < 1e-10
         assert os.path.exists(os.path.join(td, 'results', 'timecourse.png'))
+        record, _ = osi_check.load(os.path.join(td, 'results'), 'provenance.json')
+        assert [m['value'] for m in record['metrics']] == [r['positive_pct'] for r in rows]
         # Corrupt a second export's ID: duplicate exports must never inflate the series.
         source = rows[1]['source_csv']
         with open(source) as fh:
@@ -165,6 +166,7 @@ def test_cq_qc_without_standards():
         assert result['wells_with_called_melt_peaks'] == 2
         assert result['unexpected_calls'] == {'D4': 15}
         assert (root / 'cq_qc_out' / 'cq_replicates.png').exists()
+        osi_check.load(root / 'cq_qc_out')
 
 
 def test_countess_image_recount():
@@ -236,6 +238,10 @@ def test_countess_image_recount():
         assert abs(by_id['2005']['bleed_slope'] - 0.45) < 0.06, by_id['2005']
         assert os.path.exists(os.path.join(td, 'out', 'recount_comparison.png'))
         assert os.path.exists(os.path.join(td, 'out', 'recount_diagnostics.png'))
+        record, _ = osi_check.load(os.path.join(td, 'out'), 'recount_summary.json')
+        assert td not in json.dumps(record) and len(record['figures']) == 2
+        # the record carries only the gated recount, which matches the truth; the reflected-mode estimate does not
+        assert {m['metric'] for m in record['metrics']} == {'positive_objects'}
 
 
 if __name__ == '__main__':

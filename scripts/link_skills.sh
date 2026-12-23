@@ -2,11 +2,38 @@
 # Link every skill in this repo into agent skill folders, so each tool reads this one copy.
 #   scripts/link_skills.sh                      # default folders below
 #   scripts/link_skills.sh ~/some/skills/dir    # or name folders
+#
+# Always linked:   Claude Code   $CLAUDE_CONFIG_DIR/skills, else ~/.claude/skills
+#                  Codex         ~/.codex/skills
+#                  shared        ~/.agents/skills
+# If installed     Cursor        ~/.cursor/skills
+# (its folder      Gemini CLI    ~/.gemini/skills
+# in ~ exists):    Antigravity   ~/.gemini/config/skills, and ~/.gemini/antigravity/skills on versions that have it
+#                  VS Code       ~/.copilot/skills  (GitHub Copilot)
 # Existing links are replaced; real folders with the same name are left alone and reported.
 set -euo pipefail
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
-TARGETS=("$@")
-[ ${#TARGETS[@]} -eq 0 ] && TARGETS=("$HOME/.claude/skills" "$HOME/.codex/skills" "$HOME/.agents/skills")
+if [ $# -gt 0 ]; then
+  TARGETS=("$@")
+else
+  TARGETS=("${CLAUDE_CONFIG_DIR:-$HOME/.claude}/skills" "$HOME/.codex/skills" "$HOME/.agents/skills")
+  optional() {  # name, folder that shows the client is installed, skills folder
+    if [ -d "$2" ]; then TARGETS+=("$3"); else echo "skip $1 ($2 not found)"; fi
+  }
+  optional "Cursor" "$HOME/.cursor" "$HOME/.cursor/skills"
+  optional "Gemini CLI" "$HOME/.gemini" "$HOME/.gemini/skills"
+  if [ -d "$HOME/.gemini/config" ] || [ -d "$HOME/.gemini/antigravity" ]; then
+    TARGETS+=("$HOME/.gemini/config/skills")
+    [ ! -d "$HOME/.gemini/antigravity/skills" ] || TARGETS+=("$HOME/.gemini/antigravity/skills")
+  else
+    echo "skip Antigravity (no config or antigravity folder in $HOME/.gemini)"
+  fi
+  if [ -d "$HOME/.copilot" ] || [ -d "$HOME/.vscode" ]; then
+    TARGETS+=("$HOME/.copilot/skills")
+  else
+    echo "skip VS Code ($HOME/.copilot and $HOME/.vscode not found)"
+  fi
+fi
 for t in "${TARGETS[@]}"; do
   mkdir -p "$t"
   for s in "$REPO"/skills/*/; do

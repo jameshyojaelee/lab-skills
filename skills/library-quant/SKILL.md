@@ -23,8 +23,12 @@ For absolute copy numbers of a specific target (not library molarity), use `qpcr
 python3 scripts/library_quant.py config.yaml [--export-dir DIR]
 ```
 
-Outputs: `libraries.csv`, `standards.csv`, `summary.json`, `library_quant.png` (standard curve with
+Outputs: `libraries.csv`, `standards.csv`, `summary.json`, `run.osi.json`, `library_quant.png` (standard curve with
 libraries placed on it, amplification curves, concentrations vs fluorometric).
+
+Run without standards: `python3 scripts/cq_qc.py config.yaml` reports Cq means, replicate SD, melt peaks and NTCs per
+sample and group (config keys `groups`, `samples`, `ntc`; see its test). It gives no concentrations. A mean that leaves out
+wells without a Cq is a lower limit.
 
 ## Calculations
 
@@ -40,6 +44,8 @@ libraries placed on it, amplification curves, concentrations vs fluorometric).
 - Replicate Cq SD <= 0.2.
 - The two dilutions differ by about |slope| x log10(fold ratio) cycles (3.3 for 10-fold); a smaller gap
   in the less diluted wells means inhibition or carryover.
+- A library with no dilution inside the standard range gets a bound in `summary.json` -> `metrics` (>= or <= the end of
+  the curve), not a concentration. Dilute again and repeat.
 - Library Cq inside the standard range; NTC well after the lowest standard (or no Cq).
 - One melt peak per well; a second peak means adapter or primer dimer that qPCR counts as library.
 - qPCR vs fluorometric ratio: libraries with low ratios contain material that does not amplify with the

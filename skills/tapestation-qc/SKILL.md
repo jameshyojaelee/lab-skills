@@ -13,9 +13,10 @@ Script: `scripts/tapestation_qc.py`. Example run (synthetic, same file format as
 1. **The per-well CSV export** from TapeStation Analysis (File > Export): `*_compactPeakTable.csv`,
    `*_compactRegionTable.csv`, `*_Electropherogram.csv`, `*_runProperties.csv`, plus the PDF report.
    The instrument folder alone (`.HSD1000` + `.pdf`) holds no tables; ask for the export.
-2. **A sample sheet** (`sample_sheet.csv`: `Well,Sample_Name[,Group,...]`). The export has no sample
-   names. Draft one with `--draft-sheet`, fill it from the run record, and have the person confirm it
-   before any number is attributed to a sample. A wrong lane silently moves numbers between samples.
+2. **A confirmed sample sheet** (`sample_sheet.csv`: `Well,Sample_Name,Confirmed[,Group,...]`). The export has no
+   sample names. Draft one with `--draft-sheet` and fill it from the run record. The person who loaded the
+   tape checks it and sets `Confirmed` to `yes` on every row; do not set it for them. A wrong lane silently
+   moves numbers between samples.
 3. **The region window** to report (default 300-600 bp). Use the window the instrument actually applied;
    the script matches it exactly and warns if absent.
 
@@ -26,9 +27,13 @@ python3 scripts/tapestation_qc.py RUN_DIR --draft-sheet          # once, then fi
 python3 scripts/tapestation_qc.py RUN_DIR [--region 300 600] [--below 200]
 ```
 
-Outputs in `RUN_DIR/tapestation_qc/`: `qc_table.csv`, `qc.json`, `electropherograms.png`,
+Outputs in `RUN_DIR/tapestation_qc/`: `qc_table.csv`, `qc.json`, `run.osi.json`, `electropherograms.png`,
 `gel_labeled.png` (pseudo-gel from the traces, sized by the ladder, lanes named from the sheet,
 brackets per `Group`).
+
+**Attribution.** `qc.json` -> `attribution_status` is `sample_sheet_confirmed` only when every lane has a name and
+`Confirmed` = `yes`. Otherwise it is `exploratory_well_only`: tables, figures and records carry wells, not samples, and
+`attribution_reason` says what to fix. Report such a run by well and do not match wells to samples in the text.
 
 ## What is reported per sample
 

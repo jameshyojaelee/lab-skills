@@ -3,7 +3,7 @@
 
     python3 gel_quant.py config.yaml [--image other.tif] [--outdir DIR] [--compare second.tif]
 
-Outputs (in outdir): band_fits.csv, metrics.csv, amounts.csv, summary.json,
+Outputs (in outdir): band_fits.csv, metrics.csv, amounts.csv, summary.json, run.osi.json,
 gel_annotated.png, metrics.png, amounts.png (plots only when configured).
 
 Method (see ../references/method.md for the reasoning):
@@ -24,6 +24,11 @@ from PIL import Image
 from scipy.ndimage import uniform_filter1d, minimum_filter1d
 from scipy.optimize import curve_fit
 from scipy.signal import find_peaks
+
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), '..', '..', '..', '_shared'))
+import labstyle
+import osi_run
 
 
 # ---------------------------------------------------------------- image IO
@@ -57,6 +62,30 @@ def load_image(path):
     else:
         sat = float(np.nanmax(a))
     return a.astype(float), sat
+
+
+def image_scale(path, um_per_px=None):
+    """Calibration of the source pixels. um_per_px from the config is the user's word; a Bio-Rad .scn states
+    its size in mm. TIFF resolution tags are print settings on most gel exports, so they are not used."""
+    found = None
+    if path.lower().endswith('.scn'):
+        raw = open(path, 'rb').read()
+        px = re.search(rb'<size_pix width="(\d+)" height="(\d+)"', raw)
+        mm = re.search(rb'<size_mm width="([\d.]+)" height="([\d.]+)" known="true"', raw)
+        if px and mm:
+            w, h = (1000 * float(m) / int(p) for m, p in zip(mm.groups(), px.groups()))
+            if w > 0 and abs(w - h) <= 0.01 * w:
+                found = w
+    if um_per_px is not None:
+        given = osi_run.number(um_per_px, 'um_per_px')
+        if found and abs(given - found) > 0.01 * found:
+            raise osi_run.SkillError('CALIBRATION_REFUSED', f'um_per_px {given:g} in the config disagrees with '
+                                     f'{found:.4g} in the .scn file; correct one of them')
+        return dict(status='measured', umPerPx=given, source='user_confirmed', originalUnit='um_per_px')
+    if found:
+        return dict(status='measured', umPerPx=found, source='adapter_converted')
+    return dict(status='refused', umPerPx=None, source='missing',
+                missingReason='no confirmed physical scale; set um_per_px in the config if it is known')
 
 
 # ---------------------------------------------------------------- helpers
@@ -234,10 +263,6 @@ class Gel:
 
 
 # ---------------------------------------------------------------- plots (rules: _shared/FIGURES.md)
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), '..', '..', '..', '_shared'))
-import labstyle
-
-
 def _xpos(lanes, sizes):
     xs, x = [], 0.0
     for n in sizes:
@@ -257,17 +282,20 @@ def plot_gel(g, stem):
     vmax = pc.get('vmax', np.percentile(sub, 99.5))
     ax.imshow(np.clip(sub / vmax, 0, 1) ** pc.get('gamma', 0.7), cmap='gray', aspect='auto', extent=[x0, x1, y1, y0])
     for L in g.lanes:
-        ax.text(L['x'], y0 - 3, L.get('label', L['name']), ha='center', va='bottom', fontsize=6)
+        ax.text(L['x'], y0 - 3, L.get('label', L['name']), ha='center', va='bottom', fontsize=7)
     for grp in pc.get('groups', []):
         xs = [L['x'] for L in g.lanes if L['name'] in grp['lanes']]
         yy = y0 - 0.09 * (y1 - y0)
         ax.plot([min(xs) - 4, max(xs) + 4], [yy, yy], color=labstyle.INK, lw=0.6, clip_on=False)
-        ax.text(np.mean([min(xs), max(xs)]), yy - 1, grp['label'], ha='center', va='bottom', fontsize=6.5)
+        ax.text(np.mean([min(xs), max(xs)]), yy - 1, grp['label'], ha='center', va='bottom', fontsize=7)
     for an in pc.get('annotate', []):
-        ax.annotate(an['text'], (x1, an['y']), (x1 + 0.03 * (x1 - x0), an['y']), fontsize=6, va='center',
+        ax.annotate(an['text'], (x1, an['y']), (x1 + 0.03 * (x1 - x0), an['y']), fontsize=7, va='center',
                     annotation_clip=False, arrowprops=dict(arrowstyle='-', lw=0.5, color=labstyle.MUTED))
     ax.set_xticks([]); ax.set_yticks([]); [sp.set_visible(False) for sp in ax.spines.values()]
     labstyle.save(fig, stem, caption=pc.get('caption'))
+    # source pixels per PNG pixel (300 dpi); x and y differ because the crop is stretched to the figure
+    box, (w, h) = ax.get_position(), fig.get_size_inches()
+    return (x1 - x0) / (box.width * w * 300), (y1 - y0) / (box.height * h * 300)
 
 
 def plot_metrics(g, stem):
@@ -315,7 +343,7 @@ def plot_amounts(g, stem):
     clip = [any(val[(n, s_['band'])]['clip'] for s_ in pc['stack']) for n in lanes]
     ax.set_ylim(0, bottom.max() * 1.15)
     for x, b, c in zip(xs, bottom, clip):
-        ax.text(x, b + bottom.max() * 0.01, ('≥' if c else '') + f'{b:.1f}', ha='center', va='bottom', fontsize=6)
+        ax.text(x, b + bottom.max() * 0.01, ('≥' if c else '') + f'{b:.1f}', ha='center', va='bottom', fontsize=7)
     groups = [(lab['text'], [xs[lanes.index(n)] for n in lab['lanes']]) for lab in pc.get('group_labels', [])]
     labstyle.group_axis(ax, xs, [pc.get('tick_labels', {}).get(n, n) for n in lanes], groups)
     ax.set_ylabel(pc.get('ylabel', 'Relative amount'))
@@ -332,12 +360,51 @@ def write_csv(path, rows):
         w.writeheader(); w.writerows(rows)
 
 
+def record(run, g, st, bf):
+    """Controls, QC checks and metrics for summary.json and run.osi.json."""
+    roles = {L.get('role', 'sample') for L in g.lanes}
+    named = g.cfg.get('controls') or {}
+    run.control('size_marker', 'marker' in roles)
+    run.control('amount_standard', 'standard' in roles)
+    for kind in named.get('present') or []:
+        run.control(kind, True)
+    for kind in named.get('missing') or ([] if named.get('present') else ['no_enzyme_control']):
+        run.control(kind, False)
+    clipped = {r['lane'] for r in bf if r['clip']}
+    for n in g.fits:
+        run.check('band_clipping', 'flagged' if n in clipped else 'pass', sample=n)
+    if st:
+        run.check('standards_unclipped', 'pass' if st['usable'] >= 2 else 'flagged', detail=st.get('note'))
+    else:
+        run.check('standards_unclipped', 'missing_evidence', detail='no amount standard on the gel')
+    for r in g.metric_rows:
+        run.metric(r['metric'], r['value'] * 100, '%', sample=r['lane'], bound=r['bound'],
+                   missing=['an unclipped exposure'] if r['bound'] == '~' else ())
+    ref = g.cfg.get('amounts', {}).get('reference') if g.amount_rows else None
+    ref_clip = bool(ref and g.fits[ref['lane']][ref['band']]['clip'])
+    for r in g.amount_rows:
+        if ref and (r['lane'], r['band']) == (ref['lane'], ref['band']):
+            continue                                    # 1 by definition
+        op = '~' if r['clip'] and ref_clip else '>=' if r['clip'] else '<=' if ref_clip else ''
+        run.metric(f"relative_amount_{r['band']}" if ref else f"amount_per_ul_{r['band']}",
+                   r['relative' if ref else 'per_unit'], '1' if ref else '{a.u.}/uL', sample=r['lane'], bound=op,
+                   missing=['an unclipped exposure'] if op == '~' else ())
+    run.table('band_fits.csv')
+    if g.metric_rows:
+        run.table('metrics.csv', 'grouped')
+    if g.amount_rows:
+        run.table('amounts.csv', 'grouped')
+
+
 def run(cfg_path, image=None, outdir=None, compare=None, plots=True):
     cfg = yaml.safe_load(open(cfg_path))
     base = os.path.dirname(os.path.abspath(cfg_path))
     img = image or os.path.join(base, cfg['image'])
     outdir = outdir or os.path.join(base, cfg.get('outdir', 'gel_quant_out'))
+    rec = osi_run.Run('gel_quant', outdir, cfg)
+    rec.calibration = image_scale(img, cfg.get('um_per_px'))
     os.makedirs(outdir, exist_ok=True)
+    rec.input(img)
     g = Gel(cfg, img)
     g.fit(); g.metrics(); g.amounts(); st = g.standards()
     bf = [dict(lane=n, band=b, **v) for n, r in g.fits.items() for b, v in r.items() if not b.startswith('_')]
@@ -347,7 +414,8 @@ def run(cfg_path, image=None, outdir=None, compare=None, plots=True):
     if st and 'area_per_pmol' in st:
         for r in bf:
             r['pmol'] = (r['area'] - st['intercept']) / st['area_per_pmol']
-    summary = dict(image=img, saturation=g.sat, lanes={L['name']: L['x'] for L in g.lanes},
+    summary = dict(image=os.path.basename(img), um_per_px=rec.calibration['umPerPx'],
+                   uncalibrated=rec.calibration['umPerPx'] is None, saturation=g.sat, lanes={L['name']: L['x'] for L in g.lanes},
                    fit_rms={n: r['_rms'] for n, r in g.fits.items()},
                    lane_shift={n: r['_shift'] for n, r in g.fits.items()}, standards=st)
     if compare:
@@ -358,11 +426,21 @@ def run(cfg_path, image=None, outdir=None, compare=None, plots=True):
         write_csv(os.path.join(outdir, 'compare.csv'), cmp_rows)
         un = [abs(c['value'] - c['value_compare']) for c in cmp_rows if not c['clipped'] and not c['clipped_compare']]
         summary['compare_max_abs_diff_unclipped'] = max(un) if un else None
-    json.dump(summary, open(os.path.join(outdir, 'summary.json'), 'w'), indent=1)
+        rec.input(compare)
+        rec.table('compare.csv')
+    record(rec, g, st, bf)
     if plots:
-        plot_gel(g, os.path.join(outdir, 'gel_annotated'))
+        shown = plot_gel(g, os.path.join(outdir, 'gel_annotated'))
+        um = rec.calibration['umPerPx']
+        if shown:
+            with Image.open(os.path.join(outdir, 'gel_annotated.png')) as png:
+                wide, high = png.size
+            summary['gel_annotated_scale'] = dict(umPerExportedPx=um and dict(x=um * shown[0], y=um * shown[1]),
+                                                  status=rec.calibration['status'], renderedWidthPx=wide, renderedHeightPx=high,
+                                                  cropPx=cfg['plots']['gel']['crop'])
         plot_metrics(g, os.path.join(outdir, 'metrics'))
         plot_amounts(g, os.path.join(outdir, 'amounts'))
+    rec.write(summary)
     return g, summary
 
 

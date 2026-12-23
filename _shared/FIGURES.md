@@ -24,15 +24,20 @@ write it. `save()` checks the rules marked (checked) below and prints or raises 
 ## Size and type (from the lab publication theme)
 - Sizes (inches): single panel 3.5 x 2.6; two or three panels in a row 7.0 x 2.4-2.6; 2 x 2 7.0 x 4.8;
   max 7.2 x 9 (checked).
-- Arial / Helvetica (Liberation Sans as fallback), 7 pt text, 8 pt titles, 6-6.5 pt ticks; nothing under
-  6 pt (checked).
+- Arimo, or Arial / Helvetica / Liberation Sans where Arimo is not installed (same letter widths). Symbols those
+  fonts lack come from STIX Two Math. 7 pt text and ticks, 8 pt titles; nothing under 7 pt (checked). PLOS
+  asks for 8 pt.
 - Output: vector PDF with editable text (pdf.fonttype 42) is the master; a 300-dpi PNG is written for
   Notion and Slack previews only.
 
 ## Colour
 - Stages and amounts: the blue family `STAGES` (dark = furthest along / most).
-- Conditions: `COLORS` in fixed order (blue, orange, green, purple, grey). Colour follows the entity: the
-  same condition keeps its colour across figures and filters.
+- Conditions: `COLORS`, six okabe-ito colours in fixed order (blue, orange, green, purple, sky blue, vermilion),
+  and `GREY` for no-signal points and fit lines. Colour follows the entity: the same condition keeps its
+  colour across figures and filters.
+- Legend colours must stay apart for red-green colour-blind readers: CIEDE2000 of at least 12, the same
+  limit as FigSmith FIG-004 (checked). All pairs in `COLORS` pass. Yellow is left out of `COLORS` because it is too
+  close to orange. In greyscale some pairs look alike, so journals that print in grey need markers or labels.
 - Reference or target lines: dashed grey with a small right-aligned label.
 - White background, no grid (light horizontal rules only when reading values matters), no 3D, no
   shadows, no colour-only encoding (add marker shape or a label).

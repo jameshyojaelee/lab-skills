@@ -84,3 +84,4 @@ plots:
       - {band: S1, label: Stopped after step 1 (90), color: '#4a8fdc'}
       - {band: S0, label: Start only (50), color: '#b9d6f5'}
     ylabel: Relative molecules per µl sample
+    caption: 'Molecules per µl sample = band area / length / µl loaded, top strand, relative to full length (160) in lane A.'

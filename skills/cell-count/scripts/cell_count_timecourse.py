@@ -23,6 +23,7 @@ import numpy as np
 import cell_count
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), '..', '..', '..', '_shared'))
 import labstyle
+import osi_run
 
 
 def run(config_path, plots=True):
@@ -90,12 +91,23 @@ def run(config_path, plots=True):
     with (out / 'timecourse.csv').open('w', newline='') as fh:
         writer = csv.DictWriter(fh, fieldnames=list(rows[0]))
         writer.writeheader(); writer.writerows(rows)
-    (out / 'provenance.json').write_text(json.dumps(dict(config=cfg, warnings=warnings,
-        source_count=len(rows), method='Instrument calls recounted from Cloud.json; Wilson 95% intervals. '
-        'Intervals describe counted-object sampling only; aggregation, gate uncertainty and biological '
-        'variation are not included. Lowest positive brightness is descriptive, not a calibrated gate.'), indent=2))
+    rec = osi_run.Run('cell_count_timecourse', str(out), cfg)
+    rec.control('non_fluorescent_control', False)       # the export cannot show whether one was read
+    for r in rows:
+        name = f"{r['arm']} {r['count_id']}"
+        rec.input(r['source_csv'])
+        rec.check('cells_counted', 'pass' if r['objects'] >= 100 else 'flagged', sample=name, detail='at least 100')
+        rec.metric('positive_objects', r['positive_pct'], '%', sample=name, denominator=r['objects'])
+    for arm in cfg['arm_labels'].values():
+        same = len({r['excitation'] for r in rows if r['arm'] == arm}) <= 1
+        rec.check('same_excitation', 'pass' if same else 'flagged', sample=arm)
+    rec.table('timecourse.csv', 'xy')
     if plots:
         plot(rows, cfg, out)
+    rec.write(dict(config={k: v for k, v in cfg.items() if k not in ('input_globs', 'outdir')}, warnings=warnings,
+        source_count=len(rows), method='Instrument calls recounted from Cloud.json; Wilson 95% intervals. '
+        'Intervals describe counted-object sampling only; aggregation, gate uncertainty and biological '
+        'variation are not included. Lowest positive brightness is descriptive, not a calibrated gate.'), 'provenance.json')
     return rows, warnings
 
 
