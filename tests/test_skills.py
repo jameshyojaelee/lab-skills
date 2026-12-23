@@ -141,6 +141,31 @@ def test_countess_timecourse_config():
             raise AssertionError('Duplicate ID was accepted')
 
 
+def test_cq_qc_without_standards():
+    from pathlib import Path
+    import yaml
+    import cq_qc
+
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        (root / 'Quantification Cq Results.csv').write_text(
+            'Well,Cq\nA01,7\nB01,8\nC01,9\nA02,10\nB02,11\nC02,NaN\nA03,21\nB03,NaN\nD04,15\n')
+        (root / 'Melt Curve Plate View Results_SYBR.csv').write_text(
+            ',,1,2,3\nA,Peak 1,81.5,,73.0\n')
+        config = root / 'config.yaml'
+        config.write_text(yaml.safe_dump(dict(groups=['First', 'Second'],
+                               samples={'Target': {'First': 'A1-C1', 'Second': 'A2-C2'}},
+                               ntc='A3-B3')))
+        result = cq_qc.run(config)
+        target = result['samples']['Target']
+        assert target['First']['mean'] == 8 and target['First']['sd'] == 1
+        assert target['Second']['cq'] == [10, 11, None]
+        assert result['ntc']['cq'] == [21, None]
+        assert result['ntc']['melt_peaks'] == [[73.0], []]
+        assert result['wells_with_called_melt_peaks'] == 2
+        assert result['unexpected_calls'] == {'D4': 15}
+        assert (root / 'cq_qc_out' / 'cq_replicates.png').exists()
+
 
 def test_countess_image_recount():
     import csv, json

@@ -32,6 +32,7 @@ import re
 import sys
 import numpy as np
 from PIL import Image
+from scipy import ndimage as ndi
 from scipy.signal import find_peaks
 
 SKILL_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..', '..'))
@@ -178,6 +179,85 @@ def load_tiff(path):
     return np.asarray(Image.open(path), dtype=float)
 
 
+def segment_bf_cells(bf_img, min_r=4.5, max_r=30.0):
+    """Segment cell ellipses directly from a Countess Brightfield TIFF (fallback for FL-based exports)."""
+    bf = bf_img.astype(np.float32)
+    small = bf[::4, ::4]
+    bg_small = ndi.gaussian_filter(small, sigma=10.0)
+    bg = ndi.zoom(bg_small, (bf.shape[0] / small.shape[0], bf.shape[1] / small.shape[1]), order=1)
+    resid = bf - bg
+    mad = float(np.median(np.abs(resid - np.median(resid)))) * 1.4826
+    thr = max(8.0, 3.5 * mad)
+    mask = np.abs(resid) > thr
+    mask = ndi.binary_closing(mask, structure=np.ones((3, 3)))
+    mask = ndi.binary_fill_holes(mask)
+    mask = ndi.binary_opening(mask, structure=np.ones((3, 3)))
+
+    lbl, ncomp = ndi.label(mask)
+    if ncomp == 0:
+        return []
+    dist = ndi.distance_transform_edt(mask)
+    dist_s = ndi.gaussian_filter(dist, sigma=1.2)
+    peaks = (dist_s == ndi.maximum_filter(dist_s, size=7)) & (dist_s >= 3.5) & mask
+
+    cells = []
+    objs = ndi.find_objects(lbl)
+    clump_id = 0
+    min_area = math.pi * (min_r ** 2)
+    for comp_idx, sl in enumerate(objs, start=1):
+        if sl is None:
+            continue
+        cmask = (lbl[sl] == comp_idx)
+        area = int(cmask.sum())
+        if area < min_area:
+            continue
+        p_sub = peaks[sl] & cmask
+        py, px = np.nonzero(p_sub)
+        y0, x0 = sl[0].start, sl[1].start
+        if len(py) <= 1:
+            ys, xs = np.nonzero(cmask)
+            r_eq = math.sqrt(area / math.pi)
+            if r_eq > max_r:
+                continue
+            dy, dx = ys - ys.mean(), xs - xs.mean()
+            cov_xx = float(np.mean(dx * dx)) + 1e-6
+            cov_yy = float(np.mean(dy * dy)) + 1e-6
+            cov_xy = float(np.mean(dx * dy))
+            tr = cov_xx + cov_yy
+            det = max(0.0, (cov_xx - cov_yy) ** 2 + 4.0 * cov_xy ** 2)
+            l1 = max(1.0, 0.5 * (tr + math.sqrt(det)))
+            l2 = max(1.0, 0.5 * (tr - math.sqrt(det)))
+            maj = min(max_r, 2.0 * math.sqrt(l1))
+            mn = min(maj, max(min_r * 0.6, 2.0 * math.sqrt(l2)))
+            ang = 0.5 * math.degrees(math.atan2(2.0 * cov_xy, cov_xx - cov_yy))
+            cells.append({
+                'PosX': float(xs.mean()) + x0, 'PosY': float(ys.mean()) + y0,
+                'RadiusMajor': maj, 'RadiusMinor': mn, 'OrientationDegrees': ang,
+                'IsValid': True, 'ClumpIndex': None,
+            })
+        else:
+            ys, xs = np.nonzero(cmask)
+            d2 = (ys[:, None] - py[None, :]) ** 2 + (xs[:, None] - px[None, :]) ** 2
+            assign = np.argmin(d2, axis=1)
+            cid = clump_id
+            clump_id += 1
+            for k in range(len(py)):
+                sel = (assign == k)
+                ka = int(sel.sum())
+                if ka < math.pi * (min_r * 0.8) ** 2:
+                    continue
+                kys, kxs = ys[sel], xs[sel]
+                r_eq = math.sqrt(ka / math.pi)
+                if r_eq > max_r:
+                    continue
+                cells.append({
+                    'PosX': float(kxs.mean()) + x0, 'PosY': float(kys.mean()) + y0,
+                    'RadiusMajor': r_eq, 'RadiusMinor': r_eq, 'OrientationDegrees': 0.0,
+                    'IsValid': True, 'ClumpIndex': cid,
+                })
+    return cells
+
+
 def measure_read(prefix, channel='CFP', bleed_channel='GFP', bleed_mode='auto',
                  bleed_regex=None, k_sigma=3.0, default_group=None):
     """Measure per-object net fluorescence and recount positives for a single Countess export."""
@@ -195,9 +275,15 @@ def measure_read(prefix, channel='CFP', bleed_channel='GFP', bleed_mode='auto',
         cloud = json.load(fh)
 
     bf_list = [r for r in cloud.get('CellTypeResults', []) if r.get('CellType') == 'Brightfield']
-    if not bf_list:
-        raise ValueError(f'No Brightfield results in {json_path}')
-    cells = [c for c in bf_list[0].get('Cells', []) if c.get('IsValid', True)]
+    bf_fallback = False
+    if bf_list:
+        cells = [c for c in bf_list[0].get('Cells', []) if c.get('IsValid', True)]
+    else:
+        bf_path = f'{prefix}_BF.tiff'
+        if not os.path.exists(bf_path):
+            raise ValueError(f'No Brightfield results in {json_path} and missing {bf_path}')
+        cells = segment_bf_cells(load_tiff(bf_path))
+        bf_fallback = True
 
     cidx = None
     exc = None
@@ -289,7 +375,24 @@ def measure_read(prefix, channel='CFP', bleed_channel='GFP', bleed_mode='auto',
     if gbg_pri < 20.0:
         warnings.append(f'{sample} (ID {row.get("Count ID")}): flat/dark {channel} image (bg={gbg_pri:.1f})')
     csv_total = int(float(row.get('Total cells counted') or 0))
-    if csv_total and csv_total != n:
+    inst_pct_val = round(100.0 * k_inst / n, 2) if n else float('nan')
+    if bf_fallback:
+        for cube_i in (1, 2):
+            if (row.get(f'Cube {cube_i} name') or '').strip() == channel:
+                try:
+                    inst_pct_val = round(float(row.get(f'Cube {cube_i} (%)')), 2)
+                    k_inst = int(float(row.get(f'Cube {cube_i} cells counted') or 0))
+                except (TypeError, ValueError):
+                    pass
+                break
+        csv_conc = float(row.get('Total concentration') or 0)
+        conc_per_cell = (csv_conc / csv_total) if csv_total else 2615.887751
+        est_conc = n * conc_per_cell
+        warnings.append(
+            f'{sample} (ID {row.get("Count ID")}): FL-based count mode (no Brightfield objects in Cloud.json); '
+            f'segmented n={n} total cells from BF TIFF (est. {est_conc:.2e}/mL vs FL-only CSV {csv_conc:.2e}/mL, N_FL={csv_total})'
+        )
+    elif csv_total and csv_total != n:
         warnings.append(f'{sample} (ID {row.get("Count ID")}): CSV total ({csv_total}) != Cloud.json ({n})')
 
     rec = dict(
@@ -300,6 +403,7 @@ def measure_read(prefix, channel='CFP', bleed_channel='GFP', bleed_mode='auto',
         channel=channel,
         bleed_channel=bleed_channel if use_bleed else '',
         method=method,
+        object_source='BF_image_fallback' if bf_fallback else 'Cloud.json_BF',
         n_objects=n,
         n_nonclumped=n_nc,
         aggregation_pct=round(agg_pct, 2),
@@ -307,7 +411,7 @@ def measure_read(prefix, channel='CFP', bleed_channel='GFP', bleed_mode='auto',
         bg_primary=round(gbg_pri, 2),
         bg_bleed=round(gbg_bld, 2) if not math.isnan(gbg_bld) else float('nan'),
         inst_pos=k_inst,
-        inst_pct=round(100.0 * k_inst / n, 2) if n else float('nan'),
+        inst_pct=inst_pct_val,
         recount_pos=k_re,
         recount_pct=round(100.0 * k_re / n, 2) if n else float('nan'),
         recount_ci_lo=round(ci_lo, 2),
@@ -352,12 +456,16 @@ def summarize_groups(reads):
         refl_pooled = sum(r['recount_refl_pct'] * r['n_objects'] for r in rs) / n_tot if n_tot else float('nan')
         lo, hi = wilson(k_re, n_tot)
         p_re = k_re / n_tot if n_tot else float('nan')
+        if any(r.get('object_source') == 'BF_image_fallback' for r in rs):
+            inst_pct_g = round(float(np.mean([r['inst_pct'] for r in rs])), 2) if rs else float('nan')
+        else:
+            inst_pct_g = round(100.0 * k_inst / n_tot, 2) if n_tot else float('nan')
         groups.append(dict(
             group=g,
             n_reads=len(rs),
             method=rs[0]['method'],
             n_objects=n_tot,
-            inst_pooled_pct=round(100.0 * k_inst / n_tot, 2) if n_tot else float('nan'),
+            inst_pooled_pct=inst_pct_g,
             recount_pooled_pct=round(100.0 * p_re, 2) if n_tot else float('nan'),
             recount_ci_lo=round(lo, 2),
             recount_ci_hi=round(hi, 2),
@@ -408,10 +516,12 @@ def make_plots(reads, groups, diags, outdir, channel='CFP', bleed_channel='GFP',
     ax.set_xticks(x)
     ax.set_xticklabels([g['group'].replace('_', '-') for g in groups])
     ax.set_ylabel(f'{channel}+ (%)')
-    ax.set_ylim(0, min(105, max(inst_vals + rec_vals + refl_vals + [20]) * 1.22))
+    ymax = max(inst_vals + rec_vals + refl_vals + [20])
+    ax.set_ylim(0, 120 if ymax > 80 else min(108, ymax * 1.25))
+    ax.set_yticks([0, 20, 40, 60, 80, 100])
     ax.yaxis.grid(True, color=GRID, lw=0.4)
     ax.set_axisbelow(True)
-    ax.legend(frameon=False, loc='upper right', fontsize=6.5)
+    ax.legend(frameon=False, loc='upper center', ncol=3, fontsize=6.5)
     ax.set_title(f'{channel}+ instrument vs raw-image recount', loc='left', fontsize=8)
     cap_comp = (
         f'Pooled {channel}+ percentage per group comparing Countess instrument calls (light teal), '
@@ -424,9 +534,9 @@ def make_plots(reads, groups, diags, outdir, channel='CFP', bleed_channel='GFP',
 
     # 2. Per-read diagnostic grid
     n_reads = len(diags)
-    ncols = min(4, n_reads)
+    ncols = 2 if n_reads == 4 else min(4, n_reads)
     nrows = math.ceil(n_reads / ncols)
-    fig, axes = plt.subplots(nrows, ncols, figsize=(min(7.2, 1.8 * ncols), min(8.8, 1.95 * nrows)), squeeze=False)
+    fig, axes = plt.subplots(nrows, ncols, figsize=(min(7.2, max(2.8, 2.5 * ncols)), min(8.8, 2.2 * nrows)), squeeze=False)
     for idx, d in enumerate(diags):
         ax = axes[idx // ncols][idx % ncols]
         if d['use_bleed']:
