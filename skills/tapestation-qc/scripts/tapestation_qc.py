@@ -207,13 +207,45 @@ def read_props(run_dir):
     return {k.lstrip('\ufeff').strip(): (v or '').strip() for k, v in r[0].items() if k} if r else {}
 
 
+RESERVED_SHEET_COLS_LOWER = frozenset({
+    'well', 'sample', 'main_peak_bp', 'main_peak_bound', 'main_peak_pct_area',
+    'main_peak_conc_pg_ul', 'other_peaks', 'region', 'region_avg_bp',
+    'region_conc_pg_ul', 'region_molarity_nm', 'region_pct_total',
+    'pct_area_below', 'attribution_status', 'instrument_description',
+})
+
+
 def read_trace(run_dir):
     p = find(run_dir, '_Electropherogram.csv', required=False)
     if not p:
         return None
     rd = csv.reader(io.StringIO(_read_decoded_text(p), newline=''))
-    hdr = next(rd)
-    data = np.array([[float(x or 0) for x in r] for r in rd if r])
+    hdr = next(rd, None)
+    if not hdr:
+        raise SkillError('INVALID_ARGUMENT', 'Electropherogram CSV is empty')
+    parsed_rows = []
+    for row_idx, r in enumerate(rd, start=2):
+        if not r or not any(str(c).strip() for c in r):
+            continue
+        if len(r) != len(hdr):
+            raise SkillError('INVALID_ARGUMENT', f'Electropherogram row {row_idx} has {len(r)} columns, expected {len(hdr)}')
+        row_vals = []
+        for cell in r:
+            s_cell = str(cell or '').strip()
+            if not s_cell:
+                row_vals.append(0.0)
+                continue
+            try:
+                v = float(s_cell)
+            except ValueError:
+                raise SkillError('INVALID_ARGUMENT', f'Electropherogram row {row_idx} contains non-numeric value {s_cell!r}') from None
+            if not math.isfinite(v):
+                raise SkillError('INVALID_ARGUMENT', f'Electropherogram row {row_idx} contains non-finite value {s_cell!r}')
+            row_vals.append(v)
+        parsed_rows.append(row_vals)
+    if not parsed_rows:
+        return None
+    data = np.asarray(parsed_rows, dtype=float)
     wells = [h.lstrip('\ufeff').split(':')[0].strip() for h in hdr]
     return {w: data[:, i] for i, w in enumerate(wells)}
 
@@ -228,13 +260,20 @@ def read_sheet(path, required=False):
         if required:
             raise SkillError('NOT_FOUND', f'sample sheet {os.path.basename(path)} not found')
         return {}
-    fh, _ = osi_run.open_regular_nofollow(path)
-    with fh:
-        text = fh.read().decode('utf-8-sig')
+    text = _read_decoded_text(path)
     rd = csv.DictReader(io.StringIO(text, newline=''))
-    gone = {'Well', 'Sample_Name'} - set(rd.fieldnames or [])
+    raw_fields = [f.lstrip('\ufeff').strip() if f else '' for f in (rd.fieldnames or [])]
+    rd.fieldnames = raw_fields
+    gone = {'Well', 'Sample_Name'} - set(raw_fields)
     if gone:
         raise SkillError('INVALID_ARGUMENT', f'sample sheet: missing column(s) {", ".join(sorted(gone))}')
+    for fn in raw_fields:
+        if not fn:
+            continue
+        if fn.startswith('_'):
+            raise SkillError('INVALID_ARGUMENT', f'sample sheet: internal underscore-prefixed column {fn!r} is forbidden')
+        if fn not in ('Well', 'Sample_Name', 'Confirmed') and fn.lower() in RESERVED_SHEET_COLS_LOWER:
+            raise SkillError('INVALID_ARGUMENT', f'sample sheet: column {fn!r} collides with reserved instrument metric field')
     out = {}
     for r in rd:
         w = norm_well(r['Well'])
@@ -542,21 +581,27 @@ def run(run_dir, sheet=None, region=(300, 600), below=200, outdir=None, plots=Tr
     if os.path.lexists(sheet_path):
         rec_.input(sheet_path)
     recs, warns = [], []
+    extra_meta_by_well = {}
     for w in wells:
         rec, wn = lane_qc(w, peaks[w], regs.get(w), region, below)
         s = sh.get(w, {})
         rec = dict(sample=(s.get('Sample_Name') or '').strip(), **rec, attribution_status=status)
         if peaks[w]['desc'] and not confirmed:
             rec['instrument_description'] = peaks[w]['desc']        # as typed at the instrument, not a sample name
-        for k, v in s.items():
-            if k not in ('Well', 'Sample_Name', 'Confirmed') and k:
-                rec[k] = v
+        extra_meta_by_well[w] = {
+            k: v for k, v in s.items()
+            if k not in ('Well', 'Sample_Name', 'Confirmed') and k and not k.startswith('_') and k not in rec
+        }
         recs.append(rec); warns += wn
+    # Record run.osi.json metrics & QC checks strictly from instrument records BEFORE attaching display metadata
     record(rec_, recs, peaks, sh, confirmed, below)
-    public_recs = [
-        {k: v for k, v in r.items() if not k.startswith('_') and (k != 'main_peak_bound' or v)}
-        for r in recs
-    ]
+    public_recs = []
+    for r in recs:
+        pub = {k: v for k, v in r.items() if not k.startswith('_') and (k != 'main_peak_bound' or v)}
+        for mk, mv in extra_meta_by_well.get(r['well'], {}).items():
+            if mk not in pub:
+                pub[mk] = mv
+        public_recs.append(pub)
     keys = list(dict.fromkeys(k for r in public_recs for k in r))
     osi_run.write_safe_csv(os.path.join(outdir, 'qc_table.csv'), public_recs, fieldnames=keys)
     out = dict(run_dir=os.path.basename(os.path.abspath(run_dir)), assay=props.get('Assay'), run_end=props.get('Run End Date'),

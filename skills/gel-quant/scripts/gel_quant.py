@@ -105,23 +105,34 @@ def _validate_gel_config(cfg, image_override=None):
     bands = cfg['bands']
     if not isinstance(bands, list) or not bands:
         raise SkillError('INVALID_ARGUMENT', 'bands must be a non-empty list')
+    band_ids = set()
     for idx, b in enumerate(bands):
         osi_run.require_mapping_keys(b, f'bands[{idx}]', ALLOWED_GEL_BAND_KEYS, required=('id',))
         if not isinstance(b['id'], str) or not b['id'].strip():
             raise SkillError('INVALID_ARGUMENT', f'bands[{idx}].id must be a non-empty string')
+        if b['id'] in band_ids:
+            raise SkillError('INVALID_ARGUMENT', f"duplicate band id {b['id']!r}")
+        band_ids.add(b['id'])
 
     lanes = cfg['lanes']
     if not isinstance(lanes, list) or not lanes:
         raise SkillError('INVALID_ARGUMENT', 'lanes must be a non-empty list')
+    lane_names = set()
     for idx, L in enumerate(lanes):
         osi_run.require_mapping_keys(L, f'lanes[{idx}]', ALLOWED_GEL_LANE_KEYS, required=('name',))
         if not isinstance(L['name'], str) or not L['name'].strip():
             raise SkillError('INVALID_ARGUMENT', f'lanes[{idx}].name must be a non-empty string')
+        if L['name'] in lane_names:
+            raise SkillError('INVALID_ARGUMENT', f"duplicate lane name {L['name']!r}")
+        lane_names.add(L['name'])
         role = L.get('role', 'sample')
         if role not in ALLOWED_GEL_LANE_ROLES:
             raise SkillError('INVALID_ARGUMENT', f"lanes.{L['name']}.role invalid: {role!r}")
         if role == 'standard' and ('standard_band' not in L or 'standard_pmol' not in L):
             raise SkillError('INVALID_ARGUMENT', f"standard lane {L['name']!r} requires standard_band and standard_pmol")
+        if L.get('standard_band') is not None:
+            if not isinstance(L['standard_band'], str) or L['standard_band'] not in band_ids:
+                raise SkillError('INVALID_ARGUMENT', f"lanes.{L['name']}.standard_band {L['standard_band']!r} not found in bands")
         if L.get('anchor') is not None:
             _validate_anchor_block(L['anchor'], f"lanes.{L['name']}.anchor")
 
@@ -136,14 +147,24 @@ def _validate_gel_config(cfg, image_override=None):
             for nk in ('numerator', 'denominator'):
                 if not isinstance(mt[nk], list) or not mt[nk]:
                     raise SkillError('INVALID_ARGUMENT', f'metrics[{idx}].{nk} must be a non-empty list')
+                for bid in mt[nk]:
+                    if not isinstance(bid, str) or bid not in band_ids:
+                        raise SkillError('INVALID_ARGUMENT', f'metrics[{idx}].{nk} references unknown band {bid!r}')
 
     if cfg.get('amounts') is not None:
         am = cfg['amounts']
         osi_run.require_mapping_keys(am, 'amounts', ALLOWED_GEL_AMOUNTS_KEYS, required=('bands',))
         if not isinstance(am['bands'], list) or not am['bands']:
             raise SkillError('INVALID_ARGUMENT', 'amounts.bands must be a non-empty list')
+        for bid in am['bands']:
+            if not isinstance(bid, str) or bid not in band_ids:
+                raise SkillError('INVALID_ARGUMENT', f'amounts.bands references unknown band {bid!r}')
         if am.get('reference') is not None:
             osi_run.require_mapping_keys(am['reference'], 'amounts.reference', ALLOWED_GEL_REF_KEYS, required=('lane', 'band'))
+            if not isinstance(am['reference']['lane'], str) or am['reference']['lane'] not in lane_names:
+                raise SkillError('INVALID_ARGUMENT', f"amounts.reference.lane {am['reference']['lane']!r} not found in lanes")
+            if not isinstance(am['reference']['band'], str) or am['reference']['band'] not in band_ids:
+                raise SkillError('INVALID_ARGUMENT', f"amounts.reference.band {am['reference']['band']!r} not found in bands")
 
     if cfg.get('plots') is not None:
         pl = cfg['plots']
@@ -440,9 +461,15 @@ class Gel:
         s0 = float(number(f.get('sigma_init', 2.5), 'fit.sigma_init'))
         smin = float(number(f.get('sigma_min', 1.5), 'fit.sigma_min'))
         smax = float(number(f.get('sigma_max', 4.5), 'fit.sigma_max'))
+        if smin >= smax:
+            raise SkillError('INVALID_ARGUMENT', f'fit.sigma_min ({smin}) must be < fit.sigma_max ({smax})')
+        if not (smin <= s0 <= smax):
+            raise SkillError('INVALID_ARGUMENT', f'fit.sigma_init ({s0}) must be within [sigma_min={smin}, sigma_max={smax}]')
         raw_range = f.get('range', [self.y0, self.y1])
         r0 = float(number(raw_range[0], 'fit.range[0]', positive=False))
         r1 = float(number(raw_range[1], 'fit.range[1]', positive=False))
+        if r0 >= r1:
+            raise SkillError('INVALID_ARGUMENT', f'fit.range [{r0}, {r1}] must have r0 < r1')
         yy = np.arange(self.y0, self.y1).astype(float)
         out = {}
         for L in self.lanes:
@@ -459,7 +486,10 @@ class Gel:
             m = (yy >= r0 + s) & (yy <= r1 + s)
             if m.sum() < len(p0):
                 raise SkillError('INVALID_ARGUMENT', f"lane {L['name']}: fit range [{r0}, {r1}] has too few rows")
-            p, _ = curve_fit(gsum, yy[m], d[m], p0=p0, bounds=(lo, hi), maxfev=50000)
+            try:
+                p, _ = curve_fit(gsum, yy[m], d[m], p0=p0, bounds=(lo, hi), maxfev=50000)
+            except (RuntimeError, ValueError) as exc:
+                raise SkillError('FIT_FAILED', f"lane {L['name']}: Gaussian band fit failed: {exc}") from exc
             raw = self.a[self.y0:self.y1, self._col_slice(x)]
             res = {}
             for j, b in enumerate(self.bands):
@@ -531,25 +561,56 @@ class Gel:
         st = [L for L in self.lanes if L.get('role') == 'standard' and L['name'] in self.fits]
         if not st:
             return None
+        ref_band = st[0]['standard_band']
+        ref_len = self.blen.get(ref_band)
+        distinct_std_bands = {L['standard_band'] for L in st}
+        if len(distinct_std_bands) > 1 and (not ref_len or any(not self.blen.get(b) for b in distinct_std_bands)):
+            raise SkillError('INVALID_ARGUMENT', 'multiple distinct standard_band species require positive band lengths')
         pts = []
+        norm_pts = []
         for L in st:
             b = L['standard_band']
             if b not in self.fits[L['name']]:
                 raise SkillError('INVALID_ARGUMENT', f"standard_band {b!r} not found in lane {L['name']!r}")
             pmol = float(number(L.get('standard_pmol'), f"lanes.{L['name']}.standard_pmol"))
-            pts.append(dict(lane=L['name'], pmol=pmol, area=self.fits[L['name']][b]['area'],
-                            clip=self.fits[L['name']][b]['clip']))
-        usable = [p for p in pts if not p['clip']]
-        out = dict(points=pts, usable=len(usable))
+            area = self.fits[L['name']][b]['area']
+            clip = self.fits[L['name']][b]['clip']
+            b_len = self.blen.get(b)
+            norm_area = area * (float(ref_len) / float(b_len)) if (len(distinct_std_bands) > 1 and ref_len and b_len) else area
+            pts.append(dict(lane=L['name'], band=b, pmol=pmol, area=area, clip=clip))
+            norm_pts.append(dict(lane=L['name'], pmol=pmol, norm_area=norm_area, clip=clip))
+        usable = [p for p in norm_pts if not p['clip']]
+        out = dict(points=pts, usable=len(usable), standard_band=ref_band, standard_band_length=ref_len)
         if len(usable) >= 2 and len({p['pmol'] for p in usable}) >= 2:
-            k, c = np.polyfit([p['pmol'] for p in usable], [p['area'] for p in usable], 1)
-            out.update(area_per_pmol=float(k), intercept=float(c))
+            k, c = np.polyfit([p['pmol'] for p in usable], [p['norm_area'] for p in usable], 1)
+            k_f, c_f = float(k), float(c)
+            if not math.isfinite(k_f) or k_f <= 0:
+                out.update(
+                    slope_raw=k_f,
+                    intercept_raw=c_f,
+                    slope_valid=False,
+                    note=f'non-positive standard-curve slope ({k_f:.4g} area/pmol); pmol calibration refused',
+                )
+            else:
+                out.update(area_per_pmol=k_f, intercept=c_f, slope_valid=True)
         elif len(usable) >= 1:
-            out.update(area_per_pmol=usable[0]['area'] / usable[0]['pmol'], intercept=0.0,
-                       note='one unclipped standard: line through the origin; add more standards')
-        elif pts:
+            k_f = float(np.mean([p['norm_area'] / p['pmol'] for p in usable]))
+            if not math.isfinite(k_f) or k_f <= 0:
+                out.update(
+                    slope_raw=k_f,
+                    slope_valid=False,
+                    note='usable standard has non-positive signal; pmol calibration refused',
+                )
+            else:
+                note = (
+                    'one unclipped standard: line through the origin; add more standards'
+                    if len(usable) == 1
+                    else 'duplicate-concentration standards only: line through the origin; add distinct concentrations'
+                )
+                out.update(area_per_pmol=k_f, intercept=0.0, slope_valid=True, note=note)
+        elif norm_pts:
             # saturated standards only give an upper bound for unclipped sample bands
-            k = max(p['area'] / p['pmol'] for p in pts)
+            k = max(p['norm_area'] / p['pmol'] for p in norm_pts)
             out['area_per_pmol_lower_bound'] = k
             out['note'] = ('standards clipped: true area/pmol >= this value, so sample pmol = area / this value '
                            'is an upper bound (valid for unclipped sample bands only)')
@@ -673,7 +734,8 @@ def record(run, g, st, bf):
         if n in g.anchor_flagged:
             run.check('lane_anchor', 'flagged', sample=n, detail='centroid anchor window had zero signal above background')
     if st:
-        run.check('standards_unclipped', 'pass' if st['usable'] >= 2 else 'flagged', detail=st.get('note'))
+        std_ok = st['usable'] >= 2 and st.get('area_per_pmol') is not None and st['area_per_pmol'] > 0
+        run.check('standards_unclipped', 'pass' if std_ok else 'flagged', detail=st.get('note'))
     else:
         run.check('standards_unclipped', 'missing_evidence', detail='no amount standard on the gel')
     for r in g.metric_rows:
@@ -710,8 +772,32 @@ def run(cfg_path, image=None, outdir=None, compare=None, plots=True):
     bf = [dict(lane=n, band=b, **v) for n, r in g.fits.items() for b, v in r.items() if not b.startswith('_')]
     # Compute calibrated pmol BEFORE writing band_fits.csv so pmol is never discarded!
     if st and st.get('area_per_pmol') is not None and st['area_per_pmol'] > 0:
+        std_band = st.get('standard_band')
+        std_len = st.get('standard_band_length')
         for r in bf:
-            r['pmol'] = (r['area'] - st['intercept']) / st['area_per_pmol']
+            b_len = g.blen.get(r['band'])
+            if r['band'] == std_band:
+                len_scale = 1.0
+            elif std_len and b_len:
+                len_scale = float(std_len) / float(b_len)
+            else:
+                r['pmol'] = None
+                r['pmol_bound'] = ''
+                r['pmol_status'] = 'refused'
+                continue
+            raw_pmol = ((r['area'] - st['intercept']) / st['area_per_pmol']) * len_scale
+            if not math.isfinite(raw_pmol) or raw_pmol < 0:
+                r['pmol'] = None
+                r['pmol_bound'] = ''
+                r['pmol_status'] = 'refused'
+            elif r['clip']:
+                r['pmol'] = raw_pmol
+                r['pmol_bound'] = '>='
+                r['pmol_status'] = 'bound'
+            else:
+                r['pmol'] = raw_pmol
+                r['pmol_bound'] = ''
+                r['pmol_status'] = 'measured'
     write_csv(os.path.join(outdir, 'band_fits.csv'), bf)
     write_csv(os.path.join(outdir, 'metrics.csv'), g.metric_rows)
     write_csv(os.path.join(outdir, 'amounts.csv'), g.amount_rows)
@@ -737,8 +823,10 @@ def run(cfg_path, image=None, outdir=None, compare=None, plots=True):
         shown = plot_gel(g, os.path.join(outdir, 'gel_annotated'))
         um = rec.calibration['umPerPx']
         if shown:
-            with Image.open(os.path.join(outdir, 'gel_annotated.png')) as png:
-                wide, high = png.size
+            png_fh, _ = osi_run.open_regular_nofollow(os.path.join(outdir, 'gel_annotated.png'))
+            with png_fh:
+                with Image.open(png_fh) as png:
+                    wide, high = png.size
             summary['gel_annotated_scale'] = dict(umPerExportedPx=um and dict(x=um * shown[0], y=um * shown[1]),
                                                   status=rec.calibration['status'], renderedWidthPx=wide, renderedHeightPx=high,
                                                   cropPx=cfg['plots']['gel']['crop'])

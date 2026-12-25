@@ -25,11 +25,13 @@ import osi_run
 from osi_run import SkillError, number
 
 ROWS = 'ABCDEFGHIJKLMNOP'
+WELL_ID_RE = re.compile(r'^[A-P](?:[1-9]|1\d|2[0-4])$')
 
 ALLOWED_LIB_TOP_KEYS = frozenset({
     'export_dir', 'outdir', 'cq_file', 'ct_column',
-    'standards', 'ntc', 'libraries', 'study', 'design',
+    'standards', 'ntc', 'libraries', 'melt', 'study', 'design',
 })
+ALLOWED_LIB_MELT_KEYS = frozenset({'product_tm', 'tolerance'})
 ALLOWED_LIB_STD_KEYS = frozenset({'size_bp', 'levels', 'pM', 'wells'})
 ALLOWED_LIB_STD_LEVEL_KEYS = frozenset({'pM', 'wells'})
 ALLOWED_LIB_ENTRY_KEYS = frozenset({'name', 'size_bp', 'fluorometric_ng_ul', 'dilutions'})
@@ -60,7 +62,7 @@ def expand(spec):
 
 
 def find(d, pattern):
-    hits = sorted(glob.glob(os.path.join(d, pattern)))
+    hits = sorted(glob.glob(os.path.join(glob.escape(d), pattern)))
     return hits[0] if hits else None
 
 
@@ -71,7 +73,7 @@ def read_cq(cfg, export_dir):
     if p and p.endswith('.csv'):
         fh, _ = osi_run.open_regular_nofollow(p)
         with fh:
-            text = fh.read().decode('utf-8-sig')
+            text = osi_run.decode_text_bytes(fh.read())
         out = {}
         for r in csv.DictReader(io.StringIO(text, newline='')):
             try:
@@ -85,8 +87,9 @@ def read_cq(cfg, export_dir):
     if not p or not os.path.lexists(p):
         raise SkillError('NOT_FOUND', 'no Cq CSV or QuantStudio Excel export found')
     fh_xl, _ = osi_run.open_regular_nofollow(p)
-    fh_xl.close()
-    raw = pd.read_excel(p, sheet_name='Results', header=None)
+    with fh_xl:
+        xl_bytes = fh_xl.read()
+    raw = pd.read_excel(io.BytesIO(xl_bytes), sheet_name='Results', header=None)
     hits = raw.index[raw[0].astype(str).str.strip() == 'Well']
     if not len(hits):
         raise SkillError('INVALID_ARGUMENT', 'Results sheet has no header row starting with Well')
@@ -106,7 +109,7 @@ def read_melt(export_dir):
     if p:
         fh, _ = osi_run.open_regular_nofollow(p)
         with fh:
-            text = fh.read().decode('utf-8-sig')
+            text = osi_run.decode_text_bytes(fh.read())
         for r in csv.DictReader(io.StringIO(text, newline='')):
             try:
                 tm = float(r['Melt Temperature'])
@@ -123,7 +126,7 @@ def read_amp(export_dir):
         return None
     fh, _ = osi_run.open_regular_nofollow(p)
     with fh:
-        text = fh.read().decode('utf-8-sig')
+        text = osi_run.decode_text_bytes(fh.read())
     rd = csv.reader(io.StringIO(text, newline='')); hdr = next(rd)
     ci = hdr.index('Cycle'); wells = [norm_well(h) for h in hdr[ci + 1:]]
     rows = [r for r in rd if r and r[ci]]
@@ -146,11 +149,31 @@ def limits(per, fit):
     return (float('nan'), '~') if above and below else (max(above), '>=') if above else (min(below), '<=')
 
 
+def _require_valid_wells(spec, where, allow_empty=False):
+    ws = [w for w in expand(spec) if w] if spec not in (None, '', []) else []
+    if not ws:
+        if allow_empty:
+            return []
+        raise SkillError('INVALID_ARGUMENT', f'{where}: must expand to at least one well')
+    bad = [w for w in ws if not WELL_ID_RE.fullmatch(w)]
+    if bad:
+        raise SkillError('INVALID_ARGUMENT', f'{where}: invalid well coordinate(s): {", ".join(bad[:5])}')
+    return ws
+
+
 def _validate_config(cfg):
     osi_run.require_mapping_keys(cfg, 'config', ALLOWED_LIB_TOP_KEYS, required=('standards', 'libraries'))
     for sk in ('export_dir', 'outdir', 'cq_file', 'ct_column'):
         if sk in cfg and cfg[sk] is not None and (not isinstance(cfg[sk], str) or not cfg[sk].strip()):
             raise SkillError('INVALID_ARGUMENT', f'config.{sk} must be a non-empty string')
+    if cfg.get('melt') is not None:
+        osi_run.require_mapping_keys(cfg['melt'], 'melt', ALLOWED_LIB_MELT_KEYS)
+        if cfg['melt'].get('product_tm') is not None:
+            cfg['melt']['product_tm'] = float(number(cfg['melt']['product_tm'], 'melt.product_tm'))
+        if cfg['melt'].get('tolerance') is not None:
+            cfg['melt']['tolerance'] = float(number(cfg['melt']['tolerance'], 'melt.tolerance'))
+    if 'ntc' in cfg and cfg['ntc'] is not None:
+        _require_valid_wells(cfg['ntc'], 'ntc', allow_empty=True)
     st = cfg['standards']
     osi_run.require_mapping_keys(st, 'standards', ALLOWED_LIB_STD_KEYS)
     if st.get('size_bp') is not None:
@@ -163,10 +186,12 @@ def _validate_config(cfg):
         for idx, lv in enumerate(st['levels']):
             osi_run.require_mapping_keys(lv, f'standards.levels[{idx}]', ALLOWED_LIB_STD_LEVEL_KEYS, required=('pM', 'wells'))
             lv['pM'] = float(number(lv['pM'], f'standards.levels[{idx}].pM'))
+            _require_valid_wells(lv['wells'], f'standards.levels[{idx}].wells')
     elif 'pM' in st and 'wells' in st:
         if not isinstance(st['pM'], list) or not st['pM']:
             raise SkillError('INVALID_ARGUMENT', 'standards.pM must be a non-empty list')
         st['pM'] = [float(number(p, f'standards.pM[{i}]')) for i, p in enumerate(st['pM'])]
+        _require_valid_wells(st['wells'], 'standards.wells')
     else:
         raise SkillError('INVALID_ARGUMENT', 'standards requires levels or pM + wells')
 
@@ -187,13 +212,14 @@ def _validate_config(cfg):
         for didx, d in enumerate(dils):
             osi_run.require_mapping_keys(d, f'{where}.dilutions[{didx}]', ALLOWED_LIB_DILUTION_KEYS, required=('fold', 'wells'))
             d['fold'] = float(number(d.get('fold'), f'{where}.dilutions[{didx}].fold'))
+            _require_valid_wells(d['wells'], f'{where}.dilutions[{didx}].wells')
     return cfg
 
 
-def record(rec, cfg, fit, libs, pers, melt, cq):
+def record(rec, cfg, fit, libs, pers, melt, cq, std_tm=()):
     """Controls, QC checks and metrics for summary.json and run.osi.json."""
     rec.control('standard_curve', True)
-    ntc = [w for w in expand(cfg['ntc'])] if cfg.get('ntc') else []
+    ntc = [w for w in expand(cfg['ntc']) if w] if cfg.get('ntc') else []
     rec.control('no_template_control', bool(ntc))
     rec.check('standard_efficiency', 'pass' if 0.9 <= fit['efficiency'] <= 1.1 else 'flagged', detail='90 to 110%')
     rec.check('standard_r2', 'pass' if fit['r2'] >= 0.99 else 'flagged', detail='at least 0.99')
@@ -201,6 +227,11 @@ def record(rec, cfg, fit, libs, pers, melt, cq):
               else 'flagged' if any(np.isfinite(cq[w]) and cq[w] < fit['cq_range'][1] + 3 for w in ntc) else 'pass')
     rec.metric('standard_efficiency', fit['efficiency'] * 100, '%')
     rec.metric('standard_r2', fit['r2'], '1')
+    mc = cfg.get('melt') or {}
+    melt_tol = float(mc.get('tolerance', 1.5))
+    ref_tm = mc.get('product_tm')
+    if ref_tm is None and std_tm:
+        ref_tm = float(np.median(std_tm))
     for r, per, s in zip(libs, pers, cfg['libraries']):
         name = r['name']
         op = r.get('bound') or ('~' if r.get('status') == 'refused' else '')
@@ -211,9 +242,22 @@ def record(rec, cfg, fit, libs, pers, melt, cq):
                   detail='at most 0.2 cycles')
         rec.check('dilution_agreement', 'missing_evidence' if r.get('_max_dilution_gap') is None
                   else 'pass' if r['_max_dilution_gap'] <= 0.5 else 'flagged', sample=name)
-        peaks = [len(melt.get(w, [])) for d in s['dilutions'] for w in expand(d['wells'])]
-        rec.check('single_melt_peak', 'flagged' if any(n > 1 for n in peaks) else 'pass' if all(peaks) else 'missing_evidence',
-                  sample=name)
+        well_peaks = [melt.get(w, []) for d in s['dilutions'] for w in expand(d['wells'])]
+        counts = [len(p) for p in well_peaks]
+        single_tms = [p[0] for p in well_peaks if len(p) == 1]
+        tm_bad = (
+            (ref_tm is not None and any(abs(t - ref_tm) > melt_tol for t in single_tms))
+            or (ref_tm is None and single_tms and (
+                (len(single_tms) >= 2 and (max(single_tms) - min(single_tms)) > melt_tol)
+                or min(single_tms) < 75.0
+            ))
+        )
+        melt_state = (
+            'flagged' if (any(n > 1 for n in counts) or tm_bad)
+            else 'pass' if (counts and all(n == 1 for n in counts))
+            else 'missing_evidence'
+        )
+        rec.check('single_melt_peak', melt_state, sample=name)
         gone = ['a dilution inside the standard range'] if op == '~' else ()
         rec.metric('library_concentration', nM, 'nmol/L', sample=name, bound='' if op == '~' else op, missing=gone)
         if r.get('fluorometric_nM'):
@@ -342,7 +386,7 @@ def run(cfg_path, export_dir=None, outdir=None, plots=True):
         for w in expand(c):
             if np.isfinite(cq.get(w, np.nan)) and cq[w] < fit['cq_range'][1] + 3:
                 warn.append(f'NTC {w} Cq {cq[w]:.1f} close to the lowest standard')
-    record(rec_, cfg, fit, libs, pers, melt, cq)
+    record(rec_, cfg, fit, libs, pers, melt, cq, std_tm=std_tm)
     public_libs = [{k: v for k, v in r.items() if not k.startswith('_')} for r in libs]
     osi_run.write_safe_csv(
         os.path.join(outdir, 'libraries.csv'),

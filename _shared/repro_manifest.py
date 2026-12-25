@@ -81,6 +81,8 @@ LOCAL_SUMMARY_FILENAMES = (
 
 ENVELOPE_FILENAMES = ('run.osi.json', 'batch.osi.json')
 SCN_NUM_RE = rb'([+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?)'
+PACKAGE_NAME_RE = re.compile(r'^[A-Za-z0-9_.-]+$')
+MAX_SCN_PROBE_BYTES = 256 * 1024
 
 ALLOWED_MANIFEST_KEYS = frozenset({
     'schemaVersion',
@@ -242,7 +244,8 @@ def validate_repro_manifest(doc):
             fail(f'environment.{k} must be a non-empty string')
     pkgs = env['packages']
     if not isinstance(pkgs, dict) or not pkgs or not all(
-        isinstance(k, str) and k and (v is None or (isinstance(v, str) and v)) for k, v in pkgs.items()
+        isinstance(k, str) and PACKAGE_NAME_RE.fullmatch(k) and (v is None or (isinstance(v, str) and v))
+        for k, v in pkgs.items()
     ):
         fail('environment.packages invalid')
     ls = env['labstyleStrict']
@@ -351,8 +354,29 @@ def validate_repro_manifest(doc):
         um = r['umPerPx']
         if um is not None and (not osi_run._is_real_number(um) or um <= 0):
             fail(f'runs/{idx}/umPerPx invalid')
+        if r['calibrationStatus'] in ('measured', 'bound'):
+            if um is None or r['calibrationClassification'] != r['calibrationStatus']:
+                fail(f'runs/{idx} calibrated invariant violated')
+        else:
+            if um is not None or r['calibrationClassification'] not in ('uncalibrated', 'refused_non_image'):
+                fail(f'runs/{idx} refused/uncalibrated invariant violated')
         if not isinstance(r['envelopeSha256'], str) or not osi_run.SHA256_RE.fullmatch(r['envelopeSha256']):
             fail(f'runs/{idx}/envelopeSha256 invalid')
+
+    if doc['runs']:
+        cal_by_target = {(cr['target'], cr['tool']): cr for cr in cal['records']}
+        if len(cal['records']) != len(doc['runs']):
+            fail('calibration.records count must match runs count when runs are present')
+        for idx, r in enumerate(doc['runs']):
+            cr = cal_by_target.get((r['runLabel'], r['tool']))
+            if cr is None:
+                fail(f'runs/{idx} missing matching calibration.records entry')
+            if (
+                cr['status'] != r['calibrationStatus']
+                or cr['classification'] != r['calibrationClassification']
+                or cr['umPerPx'] != r['umPerPx']
+            ):
+                fail(f'runs/{idx} calibration fields contradict calibration.records')
 
     if not isinstance(doc['outputs'], list):
         fail('outputs must be an array')
@@ -376,14 +400,24 @@ def validate_repro_manifest(doc):
         fail(f'manifestDigest mismatch (expected {expected_digest}, got {doc["manifestDigest"]})')
 
 
-def _probe_raw_image_calibration(img_path, yaml_cfgs):
+def _read_bounded_scn_metadata(img_path):
+    """Read header and XML trailer bytes of a .scn file via O_NOFOLLOW with bounded memory."""
+    fh, size_b = osi_run.open_regular_nofollow(img_path)
+    with fh:
+        if size_b <= 2 * MAX_SCN_PROBE_BYTES:
+            return fh.read(2 * MAX_SCN_PROBE_BYTES)
+        head = fh.read(MAX_SCN_PROBE_BYTES)
+        fh.seek(max(0, size_b - MAX_SCN_PROBE_BYTES))
+        tail = fh.read(MAX_SCN_PROBE_BYTES)
+        return head + b'\n' + tail
+
+
+def _probe_raw_image_calibration(img_path, yaml_cfgs, total_raw_images=1):
     """Inspect raw .scn / .tif / .tiff input calibration provenance when scanning raw input files."""
     low = img_path.lower()
     found_um = None
     if low.endswith('.scn'):
-        fh, _ = osi_run.open_regular_nofollow(img_path)
-        with fh:
-            raw = fh.read()
+        raw = _read_bounded_scn_metadata(img_path)
         px = re.search(rb'<size_pix\s+width="(\d+)"\s+height="(\d+)"', raw)
         mm = re.search(rb'<size_mm\s+width="' + SCN_NUM_RE + rb'"\s+height="' + SCN_NUM_RE + rb'"\s+known="true"', raw)
         if px and mm:
@@ -399,16 +433,41 @@ def _probe_raw_image_calibration(img_path, yaml_cfgs):
     cfg_source = None
     base_name = os.path.basename(img_path)
     for cfg in yaml_cfgs:
+        raw_um = cfg.get('um_per_px')
+        raw_px = cfg.get('px_per_um')
+        given_um = float(osi_run.number(raw_um, 'um_per_px')) if raw_um is not None else None
+        given_px = float(osi_run.number(raw_px, 'px_per_um')) if raw_px is not None else None
+        if given_um is not None and given_px is not None:
+            conv = 1.0 / given_px
+            if abs(given_um - conv) / max(given_um, conv) > 0.01:
+                raise SkillError(
+                    'CALIBRATION_CONFLICT',
+                    f'um_per_px {given_um:g} conflicts with px_per_um {given_px:g} (1/px_per_um={conv:.4g})',
+                )
+
         cfg_img = cfg.get('image')
-        if cfg_img and os.path.basename(str(cfg_img)) != base_name and len(yaml_cfgs) > 1:
+        if cfg_img is not None:
+            if os.path.basename(str(cfg_img)) != base_name:
+                continue
+        elif len(yaml_cfgs) > 1 or total_raw_images > 1:
             continue
-        if cfg.get('um_per_px') is not None:
-            v = float(osi_run.number(cfg['um_per_px'], 'um_per_px'))
-            cfg_um, cfg_unit, cfg_source = v, 'um_per_px', 'user_confirmed'
+
+        if given_um is not None:
+            if found_um is not None and abs(given_um - found_um) > 0.01 * found_um:
+                raise SkillError(
+                    'CALIBRATION_REFUSED',
+                    f'um_per_px {given_um:g} in YAML disagrees with {found_um:.4g} in .scn metadata',
+                )
+            cfg_um, cfg_unit, cfg_source = given_um, 'um_per_px', 'user_confirmed'
             break
-        if cfg.get('px_per_um') is not None:
-            v = float(osi_run.number(cfg['px_per_um'], 'px_per_um'))
-            cfg_um, cfg_unit, cfg_source = 1.0 / v, 'px_per_um', 'adapter_converted'
+        if given_px is not None:
+            conv = 1.0 / given_px
+            if found_um is not None and abs(conv - found_um) > 0.01 * found_um:
+                raise SkillError(
+                    'CALIBRATION_REFUSED',
+                    f'px_per_um {given_px:g} ({conv:.4g} um/px) in YAML disagrees with {found_um:.4g} in .scn metadata',
+                )
+            cfg_um, cfg_unit, cfg_source = conv, 'px_per_um', 'adapter_converted'
             break
 
     if cfg_um is not None:
@@ -640,8 +699,8 @@ def _collect_disk_inputs(input_paths, exclude_abs=None):
     return entries, raw_images, parsed_yamls
 
 
-def _disambiguate_labels(items):
-    """Given [(path, hint)], return [(path, unique_safe_label)]."""
+def disambiguate_labels(items):
+    """Given [(path, hint)], return [(path, unique_safe_label)] using #1/#2 suffixing matching batch_qc_summary."""
     counts = {}
     for _, hint in items:
         s = _safe_rel_label(hint)
@@ -653,10 +712,50 @@ def _disambiguate_labels(items):
         if counts[s] > 1:
             idx = used.get(s, 0) + 1
             used[s] = idx
-            out.append((p, f'{s}-{idx}'))
+            out.append((p, f'{s}#{idx}'))
         else:
             out.append((p, s))
     return out
+
+
+_disambiguate_labels = disambiguate_labels
+
+
+def _merge_and_check_inputs(disk_inputs, recorded_inputs):
+    """Merge disk_verified inputs with run_record inputs; fail closed with INPUT_TAMPERED on SHA-256 conflicts."""
+    disk_shas_by_base = {}
+    for e in disk_inputs:
+        disk_shas_by_base.setdefault(os.path.basename(e['name']), set()).add(e['sha256'])
+
+    rec_shas_by_base = {}
+    for rec_in in recorded_inputs:
+        rec_shas_by_base.setdefault(os.path.basename(rec_in['name']), set()).add(rec_in['sha256'])
+
+    # Any filename present in BOTH on-disk inputs and recorded run inputs must have consistent SHA-256 sets
+    for bname in sorted(set(disk_shas_by_base) & set(rec_shas_by_base)):
+        d_set = disk_shas_by_base[bname]
+        r_set = rec_shas_by_base[bname]
+        unmatched_rec = r_set - d_set
+        unmatched_disk = d_set - r_set
+        if unmatched_rec or unmatched_disk:
+            raise SkillError(
+                'INPUT_TAMPERED',
+                f'on-disk input {bname!r} SHA-256 does not match run record digest',
+            )
+
+    disk_by_base_sha = {(os.path.basename(e['name']), e['sha256']): e for e in disk_inputs}
+    merged_inputs = list(disk_inputs)
+    for rec_in in recorded_inputs:
+        key = (os.path.basename(rec_in['name']), rec_in['sha256'])
+        if key in disk_by_base_sha:
+            continue
+        merged_inputs.append(rec_in)
+
+    dedup_inputs = {}
+    for inp in merged_inputs:
+        ikey = (inp['runLabel'] or '', inp['name'], inp['sha256'], inp['source'])
+        dedup_inputs[ikey] = inp
+    return [dedup_inputs[k] for k in sorted(dedup_inputs)]
 
 
 def build_manifest(paths, inputs=None, exclude_dir=None):
@@ -737,22 +836,7 @@ def build_manifest(paths, inputs=None, exclude_dir=None):
         all_outputs.extend(r_out)
 
     disk_inputs, raw_images, parsed_yamls = _collect_disk_inputs(direct_input_paths, exclude_abs=exclude_abs)
-
-    # Merge disk_verified inputs with run_record inputs (upgrading matching basename+sha256 entries; failing on tamper if single-run)
-    disk_by_base_sha = {(os.path.basename(e['name']), e['sha256']): e for e in disk_inputs}
-    merged_inputs = list(disk_inputs)
-    for rec_in in recorded_inputs:
-        key = (os.path.basename(rec_in['name']), rec_in['sha256'])
-        if key in disk_by_base_sha:
-            continue
-        merged_inputs.append(rec_in)
-
-    # Deduplicate identical input tuples deterministically
-    dedup_inputs = {}
-    for inp in merged_inputs:
-        ikey = (inp['runLabel'] or '', inp['name'], inp['sha256'], inp['source'])
-        dedup_inputs[ikey] = inp
-    sorted_inputs = [dedup_inputs[k] for k in sorted(dedup_inputs)]
+    sorted_inputs = _merge_and_check_inputs(disk_inputs, recorded_inputs)
 
     # Calibration provenance across runs and/or raw image inputs
     calibrated_tools = {
@@ -790,8 +874,9 @@ def build_manifest(paths, inputs=None, exclude_dir=None):
         ))
 
     if not raw_run_infos and raw_images:
+        n_imgs = len(raw_images)
         for img_label, img_path in sorted(raw_images, key=lambda x: x[0]):
-            probed = _probe_raw_image_calibration(img_path, parsed_yamls)
+            probed = _probe_raw_image_calibration(img_path, parsed_yamls, total_raw_images=n_imgs)
             cal_records.append(dict(target=img_label, tool=None, **probed))
 
     dedup_outputs = {}
@@ -815,8 +900,8 @@ def build_manifest(paths, inputs=None, exclude_dir=None):
     return doc
 
 
-def build_for_batch(valid_run_dirs_and_labels, batch_outdir):
-    """Build and write repro_manifest.json for batch_qc_summary covering all valid runs plus batch rollup outputs."""
+def build_for_batch(valid_run_dirs_and_labels, batch_outdir, extra_inputs=None, write_file=True):
+    """Build (and optionally write) repro_manifest.json for batch_qc_summary covering valid runs + batch outputs."""
     batch_outdir_abs = _ensure_regular_dir(batch_outdir)
     raw_run_infos = []
     recorded_inputs = []
@@ -842,6 +927,11 @@ def build_for_batch(valid_run_dirs_and_labels, batch_outdir):
                 role=classify_output_role(bname),
                 runLabel=None,
             ))
+
+    disk_inputs = []
+    if extra_inputs:
+        disk_inputs, _, _ = _collect_disk_inputs(list(extra_inputs), exclude_abs=batch_outdir_abs)
+    sorted_inputs = _merge_and_check_inputs(disk_inputs, recorded_inputs)
 
     calibrated_tools = {
         ri['tool'] for ri in raw_run_infos if ri['calibration']['status'] in ('measured', 'bound')
@@ -876,10 +966,6 @@ def build_for_batch(valid_run_dirs_and_labels, batch_outdir):
             envelopeSha256=ri['envelopeSha256'],
         ))
 
-    dedup_inputs = {}
-    for inp in recorded_inputs:
-        ikey = (inp['runLabel'] or '', inp['name'], inp['sha256'], inp['source'])
-        dedup_inputs[ikey] = inp
     dedup_outputs = {}
     for out in all_outputs:
         okey = (out['runLabel'] or '', out['name'], out['sha256'])
@@ -891,14 +977,15 @@ def build_for_batch(valid_run_dirs_and_labels, batch_outdir):
         manifestDigest='',
         environment=_collect_environment(),
         calibration=_summarize_calibration_records(cal_records),
-        inputs=[dedup_inputs[k] for k in sorted(dedup_inputs)],
+        inputs=sorted_inputs,
         runs=runs_out,
         outputs=[dedup_outputs[k] for k in sorted(dedup_outputs)],
     )
     doc['manifestDigest'] = compute_manifest_digest(doc)
     validate_repro_manifest(doc)
-    out_path = os.path.join(batch_outdir_abs, MANIFEST_FILENAME)
-    osi_run.dump(doc, out_path)
+    if write_file:
+        out_path = os.path.join(batch_outdir_abs, MANIFEST_FILENAME)
+        osi_run.dump(doc, out_path)
     return doc
 
 
@@ -929,6 +1016,20 @@ def run(paths, inputs=None, outdir=None):
     return doc
 
 
+def _discover_valid_batch_runs_for_verify(paths, batch_outdir_abs):
+    """Discover valid run directories for verifying a batch_qc_summary manifest using identical #1/#2 labels."""
+    import batch_qc_summary as _bqs
+    discovered = _bqs._discover_run_files(paths, batch_outdir_abs)
+    valid = []
+    for run_osi_p, label, pre_err in discovered:
+        if pre_err is not None:
+            continue
+        row, parent_dir, _ = _bqs._inspect_one_run(run_osi_p, label, pre_err)
+        if row['schema_valid'] and parent_dir is not None:
+            valid.append((parent_dir, label))
+    return valid
+
+
 def verify_manifest_file(manifest_path, paths=None, inputs=None):
     """Verify repro_manifest.json schema closedness, manifestDigest, and (when paths given) on-disk SHA-256 parity."""
     try:
@@ -939,13 +1040,46 @@ def verify_manifest_file(manifest_path, paths=None, inputs=None):
     except Exception as exc:
         raise SkillError('INVALID_ARGUMENT', f'invalid repro_manifest.json: {str(exc).splitlines()[0][:220]}') from None
 
+    manifest_dir = os.path.dirname(os.path.abspath(os.fspath(manifest_path)))
+    is_batch_manifest = any(
+        o['runLabel'] is None and o['name'] in ('batch.osi.json', 'batch_qc.json', 'batch_qc.csv')
+        for o in doc['outputs']
+    )
+
+    if is_batch_manifest and not paths and not inputs:
+        # Even without source run paths, verify batch rollup artifacts in manifest_dir match recorded SHA-256s
+        recorded_batch_outs = {o['name']: (o['sha256'], o['sizeBytes']) for o in doc['outputs'] if o['runLabel'] is None}
+        for bname, (want_sha, want_sz) in recorded_batch_outs.items():
+            bpath = os.path.join(manifest_dir, bname)
+            if not os.path.lexists(bpath):
+                raise SkillError('MANIFEST_DRIFT', f'missing batch artifact {bname}')
+            got_sha, got_sz = osi_run.sha256_and_size(bpath)
+            if got_sha != want_sha or got_sz != want_sz:
+                raise SkillError('MANIFEST_DRIFT', f'batch artifact {bname} drifted from recorded manifest')
+        return doc
+
     if paths or inputs:
-        manifest_dir = os.path.dirname(os.path.abspath(os.fspath(manifest_path)))
-        scanned_abs = {os.path.abspath(os.fspath(p)) for p in (paths or [])} | {
-            os.path.abspath(os.fspath(p)) for p in (inputs or [])
-        }
-        exclude_dir = None if manifest_dir in scanned_abs else manifest_dir
-        fresh = build_manifest(paths or [], inputs=inputs, exclude_dir=exclude_dir)
+        if is_batch_manifest and paths:
+            norm_paths = [os.path.abspath(os.fspath(p)) for p in paths]
+            if norm_paths == [manifest_dir]:
+                recorded_batch_outs = {o['name']: (o['sha256'], o['sizeBytes']) for o in doc['outputs'] if o['runLabel'] is None}
+                for bname, (want_sha, want_sz) in recorded_batch_outs.items():
+                    bpath = os.path.join(manifest_dir, bname)
+                    if not os.path.lexists(bpath):
+                        raise SkillError('MANIFEST_DRIFT', f'missing batch artifact {bname}')
+                    got_sha, got_sz = osi_run.sha256_and_size(bpath)
+                    if got_sha != want_sha or got_sz != want_sz:
+                        raise SkillError('MANIFEST_DRIFT', f'batch artifact {bname} drifted from recorded manifest')
+                return doc
+            valid_runs = _discover_valid_batch_runs_for_verify(paths, manifest_dir)
+            fresh = build_for_batch(valid_runs, manifest_dir, extra_inputs=inputs, write_file=False)
+        else:
+            scanned_abs = {os.path.abspath(os.fspath(p)) for p in (paths or [])} | {
+                os.path.abspath(os.fspath(p)) for p in (inputs or [])
+            }
+            exclude_dir = None if manifest_dir in scanned_abs else manifest_dir
+            fresh = build_manifest(paths or [], inputs=inputs, exclude_dir=exclude_dir)
+
         mismatches = []
         if fresh['inputs'] != doc['inputs']:
             mismatches.append('inputs digest set drifted from recorded manifest')

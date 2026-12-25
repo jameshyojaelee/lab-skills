@@ -11,7 +11,7 @@ Outputs (outdir): wells.csv, standards.csv, single_bead_<group>.csv, poisson_<gr
 bulk.csv, summary.json, run.osi.json, figures (qpcr_qc.png, qpcr_results.png).
 See ../references/method.md for formulas and ../references/lessons.md for pitfalls.
 """
-import argparse, os, re, sys
+import argparse, io, math, os, re, sys
 from math import exp, factorial
 import numpy as np
 import pandas as pd
@@ -41,9 +41,17 @@ ALLOWED_QPCR_DILUTION_KEYS = frozenset({'fold', 'wells'})
 
 
 # ------------------------------------------------------------------ input
-def read_sheet(path, name):
+def read_sheet(excel_src, name):
     """QuantStudio .xls/.xlsx: header row is the first row whose first cell is 'Well'."""
-    raw = pd.read_excel(path, sheet_name=name, header=None)
+    if isinstance(excel_src, pd.ExcelFile):
+        pass
+    elif isinstance(excel_src, (bytes, bytearray)):
+        excel_src = io.BytesIO(excel_src)
+    elif isinstance(excel_src, (str, os.PathLike)):
+        fh_xl, _ = osi_run.open_regular_nofollow(excel_src)
+        with fh_xl:
+            excel_src = io.BytesIO(fh_xl.read())
+    raw = pd.read_excel(excel_src, sheet_name=name, header=None)
     hits = raw.index[raw[0].astype(str).str.strip() == 'Well'] if raw.shape[1] else []
     if not len(hits):
         raise ValueError(f'{name} sheet: no header row starting with "Well"')
@@ -87,13 +95,18 @@ def require(df, sheet, *columns):
 def load_wells(export, ct_col='CT'):
     """Returns (wells, melt_import). A run without a melt sheet is 'missing_evidence'; a melt sheet that is there
     but cannot be read is 'import_error'. Neither is a pass. Preserves ALL melt peaks per well."""
-    fh_xl, _ = osi_run.open_regular_nofollow(export)
-    fh_xl.close()
+    if isinstance(export, (bytes, bytearray)):
+        excel_bytes = bytes(export)
+    else:
+        fh_xl, _ = osi_run.open_regular_nofollow(export)
+        with fh_xl:
+            excel_bytes = fh_xl.read()
     try:
-        sheets = pd.ExcelFile(export).sheet_names
+        xf = pd.ExcelFile(io.BytesIO(excel_bytes))
+        sheets = xf.sheet_names
         if 'Results' not in sheets:
             raise ValueError(f'no Results sheet; found {", ".join(sheets)}')
-        r = read_sheet(export, 'Results')
+        r = read_sheet(xf, 'Results')
         require(r, 'Results', 'Well Position', ct_col)
     except ValueError as e:
         raise SkillError('INVALID_ARGUMENT', f'{e} (set ct_column if the Ct column has another name)') from None
@@ -108,7 +121,7 @@ def load_wells(export, ct_col='CT'):
         melt = dict(status='missing_evidence', reason='no Melt Curve Result sheet in the export')
     else:
         try:
-            m = read_sheet(export, 'Melt Curve Result')
+            m = read_sheet(xf, 'Melt Curve Result')
             require(m, 'Melt Curve Result', 'Well Position', 'Tm')
             m['well'] = m['Well Position'].astype(str).str.strip()
             tm_vals = pd.to_numeric(m['Tm'], errors='coerce')
@@ -326,7 +339,7 @@ def single_bead(wells, g, q, unit=None):
             bg = 0.0
     else:
         bg = 0.0
-    d['copies_minus_bg'] = d.copies - bg
+    d['copies_minus_bg'] = np.maximum(0.0, d.copies - bg)
     # unit = copies of one bead; from this block's median unless given (use a low-lambda block)
     if unit is None or not np.isfinite(unit) or unit <= 0:
         pos_beads = d.loc[d.bead, 'copies_minus_bg']
@@ -499,15 +512,19 @@ def record(rec, cfg, wells, fit, sb, bk, melt):
 
     absent_state = 'import_error' if melt['status'] == 'import_error' else 'missing_evidence'
     ptm = (cfg.get('melt') or {}).get('product_tm')
+    lowest_std_ct = float(fit['slope'] * np.log10(fit['range_copies'][0]) + fit['intercept'])
     for name, ws in ctrl.items():
         c = wells[wells.well.isin(ws) & wells.Ct.notna()]
-        if melt['status'] != 'ok':
+        early_ct = bool(len(c) and (c.Ct < lowest_std_ct + 3.0).any())
+        if early_ct:
+            c_state = 'flagged'
+        elif melt['status'] != 'ok':
             c_state = absent_state
         elif ptm is None:
             c_state = 'not_evaluated'
         elif c['_has_product_tm'].any():
             c_state = 'flagged'
-        elif (c.melt_status == 'fail').all():
+        elif len(c) == 0 or (c.melt_status == 'fail').all():
             c_state = 'pass'
         else:
             c_state = absent_state
@@ -557,9 +574,13 @@ def run(cfg_path, export=None, outdir=None, make_plots=True):
     export = export or os.path.join(base, cfg['export'])
     rec = osi_run.Run('qpcr_quant', outdir or os.path.join(base, cfg.get('outdir', 'qpcr_quant_out')), cfg)
     outdir = rec.outdir
-    export_sha = osi_run.sha256(export)
+    fh_xl, _ = osi_run.open_regular_nofollow(export)
+    with fh_xl:
+        excel_bytes = fh_xl.read()
+    import hashlib as _hashlib
+    export_sha = _hashlib.sha256(excel_bytes).hexdigest()
     cfg_sha = osi_run.sha256(cfg_path)
-    wells, melt = load_wells(export, cfg.get('ct_column', 'CT'))
+    wells, melt = load_wells(excel_bytes, cfg.get('ct_column', 'CT'))
     os.makedirs(outdir, exist_ok=True)
     rec.inputs.append(dict(file=os.path.basename(cfg_path), sha256=cfg_sha))
     rec.inputs.append(dict(file=os.path.basename(export), sha256=export_sha))
@@ -573,7 +594,7 @@ def run(cfg_path, export=None, outdir=None, make_plots=True):
     if mc.get('product_tm') is not None:        # blank, not False, where there is no Tm to judge
         wells['melt_ok'] = wells.melt_status.map({'pass': True, 'fail': False})
     osi_run.write_safe_df_csv(_public_df(s), os.path.join(outdir, 'standards.csv'))
-    summary = dict(export=os.path.basename(export), standard_curve=fit, single_bead={}, controls={})
+    summary = dict(export=os.path.basename(export), standard_curve=fit, single_bead={}, controls={}, control_details={})
     sb = {}
     unit = None
     for g in cfg.get('single_bead') or []:
@@ -590,25 +611,46 @@ def run(cfg_path, export=None, outdir=None, make_plots=True):
         agg = bk.groupby('sample').per_bead.agg(['mean', 'min', 'max', 'count'])
         summary['bulk'] = {k: {c: float(v) for c, v in r.items()} for k, r in agg.iterrows()}
         dd = bk.groupby(['sample', 'dilution']).Ct.mean().unstack()
-        if dd.shape[1] == 2:  # dilution check: expected delta Ct = log10(fold ratio) / -slope ... per 10x ~ 3.32
-            f0, f1 = sorted(dd.columns)
-            exp_d = np.log10(f1 / f0) * -fit['slope']
-            summary['bulk_dilution_check'] = {k: dict(delta_ct=float(r[f1] - r[f0]), expected=float(exp_d)) for k, r in dd.iterrows()}
-            for k, v in summary['bulk_dilution_check'].items():
-                gap = abs(v['delta_ct'] - v['expected'])
-                rec.check('bulk_dilution', 'pass' if gap <= 0.5 else 'flagged' if gap == gap else 'missing_evidence', sample=k)
+        if dd.shape[1] >= 2:  # dilution check across all consecutive sorted dilution pairs
+            sorted_folds = sorted(dd.columns)
+            bulk_dil_chk = {}
+            for k, r in dd.iterrows():
+                pair_gaps = []
+                first_dc, first_exp = float('nan'), float('nan')
+                for p_idx, (fa, fb) in enumerate(zip(sorted_folds, sorted_folds[1:])):
+                    dc = float(r[fb] - r[fa])
+                    exp_d = float(np.log10(fb / fa) * -fit['slope'])
+                    if p_idx == 0:
+                        first_dc, first_exp = dc, exp_d
+                    if math.isfinite(dc):
+                        pair_gaps.append(abs(dc - exp_d))
+                max_gap = max(pair_gaps) if pair_gaps else float('nan')
+                entry = dict(delta_ct=first_dc, expected=first_exp)
+                if len(sorted_folds) > 2:
+                    entry['max_abs_gap'] = max_gap
+                bulk_dil_chk[k] = entry
+                rec.check(
+                    'bulk_dilution',
+                    'pass' if (math.isfinite(max_gap) and max_gap <= 0.5)
+                    else 'flagged' if math.isfinite(max_gap)
+                    else 'missing_evidence',
+                    sample=k,
+                )
+            summary['bulk_dilution_check'] = bulk_dil_chk
     for cg in cfg.get('controls', []):
         d = wells[wells.well.isin(expand_wells(cg['wells']))]
         all_tms = [float(x) for tms in d['_tms'] for x in tms]
-        summary['controls'][cg['name']] = dict(
+        ctrl_info = dict(
             n=int(len(d)),
             min_ct=float(d.Ct.min()) if d.Ct.notna().any() else None,
             tm=all_tms,
         )
+        summary['controls'][cg['name']] = ctrl_info
+        summary['control_details'][cg['name']] = ctrl_info
     osi_run.write_safe_df_csv(_public_df(wells), os.path.join(outdir, 'wells.csv'))
     summary['melt'] = record(rec, cfg, wells, fit, sb, bk, melt)
     if make_plots:
-        plots(cfg, wells, _public_df(s), fit, sb, bk, outdir, try_sheet(export, 'Amplification Data'), try_sheet(export, 'Melt Curve Raw Data'))
+        plots(cfg, wells, _public_df(s), fit, sb, bk, outdir, try_sheet(excel_bytes, 'Amplification Data'), try_sheet(excel_bytes, 'Melt Curve Raw Data'))
     rec.write(summary)
     return summary
 

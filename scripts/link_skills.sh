@@ -12,13 +12,25 @@
 #                  VS Code       ~/.copilot/skills  (GitHub Copilot)
 # Existing links are replaced; real folders with the same name are left alone and reported.
 set -euo pipefail
+shopt -s nullglob
+
+SCRIPT_PATH="$0"
+while [ -L "$SCRIPT_PATH" ]; do
+  SCRIPT_DIR="$(cd -P "$(dirname "$SCRIPT_PATH")" && pwd)"
+  LINK_TARGET="$(readlink "$SCRIPT_PATH")"
+  case "$LINK_TARGET" in
+    /*) SCRIPT_PATH="$LINK_TARGET" ;;
+    *)  SCRIPT_PATH="$SCRIPT_DIR/$LINK_TARGET" ;;
+  esac
+done
+
 POS_TARGETS=()
 PARSE_OPTS=1
 for arg in "$@"; do
   if [ "$PARSE_OPTS" -eq 1 ]; then
     case "$arg" in
       -h|--help)
-        sed -n '2,13p' "$0"
+        sed -n '2,13p' "$SCRIPT_PATH"
         exit 0
         ;;
       --)
@@ -33,7 +45,12 @@ for arg in "$@"; do
   fi
   POS_TARGETS+=("$arg")
 done
-REPO="$(cd "$(dirname "$0")/.." && pwd)"
+REPO="$(cd -P "$(dirname "$SCRIPT_PATH")/.." && pwd)"
+SKILL_DIRS=("$REPO"/skills/*/)
+if [ ${#SKILL_DIRS[@]} -eq 0 ]; then
+  echo "error: no skill directories found under $REPO/skills" >&2
+  exit 1
+fi
 if [ ${#POS_TARGETS[@]} -gt 0 ]; then
   TARGETS=("${POS_TARGETS[@]}")
 else
@@ -56,8 +73,12 @@ else
   fi
 fi
 for t in "${TARGETS[@]}"; do
+  if [ -L "$t" ]; then
+    echo "error: refusing symlinked target skills directory: $t" >&2
+    exit 1
+  fi
   mkdir -p "$t"
-  for s in "$REPO"/skills/*/; do
+  for s in "${SKILL_DIRS[@]}"; do
     n="$(basename "$s")"
     if [ -e "$t/$n" ] && [ ! -L "$t/$n" ]; then
       echo "skip $t/$n (a real folder exists; move it away first)"; continue

@@ -50,7 +50,7 @@ def find_csvs(paths):
     out = []
     for i, raw_p in enumerate(paths, start=1):
         p = osi_run.check_no_symlink_ancestors(raw_p)
-        cands = [p] if os.path.isfile(p) else glob.glob(os.path.join(p, '**', '*.csv'), recursive=True)
+        cands = [p] if os.path.isfile(p) else glob.glob(os.path.join(glob.escape(p), '**', '*.csv'), recursive=True)
         before = len(out)
         for c in cands:
             if os.path.islink(c):
@@ -58,7 +58,7 @@ def find_csvs(paths):
             try:
                 fh, _ = osi_run.open_regular_nofollow(c)
                 with fh:
-                    first_chunk = fh.read(256).decode('utf-8-sig')
+                    first_chunk = osi_run.decode_text_bytes(fh.read(256))
                 if first_chunk.startswith('Count ID'):
                     out.append(c)
             except UnicodeDecodeError:
@@ -85,42 +85,74 @@ def cloud(csv_path):
     with fh:
         d = osi_run.strict_json_loads(fh.read())
     res = {}
+    cube_indices = {}
+    ordered_cubes = []
     for ct in d.get('CellTypeResults', []):
         cells = [c for c in ct.get('Cells', []) if c.get('IsValid', True)]
-        res[ct['CellType']] = dict(cube=(ct.get('Cube') or {}).get('Name'), cells=cells,
-                                   light=ct.get('NormalizedLightIntensity'))
+        cube_name = (ct.get('Cube') or {}).get('Name')
+        f_idx = ct.get('FluorescentIndex')
+        res[ct['CellType']] = dict(cube=cube_name, cells=cells, light=ct.get('NormalizedLightIntensity'), f_idx=f_idx)
+        if cube_name:
+            idx_val = int(f_idx) if isinstance(f_idx, int) and not isinstance(f_idx, bool) and f_idx >= 0 else len(ordered_cubes)
+            cube_indices[cube_name] = idx_val
+            ordered_cubes.append((cube_name, idx_val))
     bf = res.get('Brightfield')
     if not bf:
         return None
     cells = bf['cells']
     out = dict(n_objects=len(cells),
                n_clumped=sum(c.get('ClumpIndex') is not None for c in cells),
-               size_um=[c.get('Size') for c in cells])
-    if cells and cells[0].get('FluorescentBrightness'):
-        b = np.array([c['FluorescentBrightness'][0] for c in cells], float)
-        f = np.array([bool(c['IsFluorescent'][0]) for c in cells])
-        free = np.array([c.get('ClumpIndex') is None for c in cells])
-        out.update(brightness=b.tolist(), positive=f.tolist(),
-                   k_pos=int(f.sum()), k_pos_nonclumped=int(f[free].sum()), n_nonclumped=int(free.sum()),
-                   effective_gate=float(b[f].min()) if f.any() else None,
-                   cube=next((v['cube'] for v in res.values() if v['cube']), None))
+               size_um=[c.get('Size') for c in cells],
+               cubes={})
+    free = np.array([c.get('ClumpIndex') is None for c in cells], dtype=bool)
+    if cells:
+        if not ordered_cubes and isinstance(cells[0].get('FluorescentBrightness'), list) and cells[0]['FluorescentBrightness']:
+            ordered_cubes.append((None, 0))
+        for cube_idx_pos, (c_name, f_i) in enumerate(ordered_cubes):
+            if not all(
+                isinstance(c.get('FluorescentBrightness'), list) and len(c['FluorescentBrightness']) > f_i
+                and isinstance(c.get('IsFluorescent'), list) and len(c['IsFluorescent']) > f_i
+                for c in cells
+            ):
+                continue
+            b = np.array([c['FluorescentBrightness'][f_i] for c in cells], float)
+            f = np.array([bool(c['IsFluorescent'][f_i]) for c in cells], bool)
+            c_summary = dict(
+                brightness=b.tolist(), positive=f.tolist(),
+                k_pos=int(f.sum()), k_pos_nonclumped=int(f[free].sum()), n_nonclumped=int(free.sum()),
+                effective_gate=float(b[f].min()) if f.any() else None,
+                cube=c_name,
+            )
+            if c_name:
+                out['cubes'][c_name] = c_summary
+            if cube_idx_pos == 0:
+                out.update(c_summary)
     return out
+
+
+def _nonneg_fnum(v):
+    x = fnum(v)
+    return x if (math.isfinite(x) and x >= 0) else float('nan')
 
 
 def read_one(path, default_group):
     fh, _ = osi_run.open_regular_nofollow(path)
     with fh:
-        rows = list(csv.DictReader(io.StringIO(fh.read().decode('utf-8-sig'), newline='')))
+        rows = list(csv.DictReader(io.StringIO(osi_run.decode_text_bytes(fh.read()), newline='')))
+    c = cloud(path)
     recs = []
-    for r in rows:
+    for row_idx, r in enumerate(rows):
         name = (r.get('Sample name') or '').strip() or os.path.basename(path)[:-4]
-        rec = dict(file=path, count_id=r.get('Count ID'), sample=name, time=r.get('Date & Time'),
+        v_pct = _nonneg_fnum(r.get('Viability (%)'))
+        if math.isfinite(v_pct) and v_pct > 100.0:
+            v_pct = float('nan')
+        rec = dict(file=path, _row_index=row_idx, count_id=r.get('Count ID'), sample=name, time=r.get('Date & Time'),
                    mode=r.get('Count mode'),
-                   total_per_ml=fnum(r.get('Total concentration')), live_per_ml=fnum(r.get('Live concentration')),
-                   dead_per_ml=fnum(r.get('Dead concentration')), total_counted=fnum(r.get('Total cells counted')),
-                   live_counted=fnum(r.get('Live cells counted')), dead_counted=fnum(r.get('Dead cells counted')),
-                   viability_pct=fnum(r.get('Viability (%)')), live_size_um=fnum(r.get('Live average size (um)')),
-                   aggregation_pct=fnum(r.get('Aggregation (%)')),
+                   total_per_ml=_nonneg_fnum(r.get('Total concentration')), live_per_ml=_nonneg_fnum(r.get('Live concentration')),
+                   dead_per_ml=_nonneg_fnum(r.get('Dead concentration')), total_counted=_nonneg_fnum(r.get('Total cells counted')),
+                   live_counted=_nonneg_fnum(r.get('Live cells counted')), dead_counted=_nonneg_fnum(r.get('Dead cells counted')),
+                   viability_pct=v_pct, live_size_um=_nonneg_fnum(r.get('Live average size (um)')),
+                   aggregation_pct=_nonneg_fnum(r.get('Aggregation (%)')),
                    stain_corrected=r.get('1:1 Stain corrected'), predilution_corrected=r.get('Pre-Dilution corrected'))
         unmeasured_viability = (
             (not math.isfinite(rec['live_counted']) and not math.isfinite(rec['dead_counted']))
@@ -140,23 +172,26 @@ def read_one(path, default_group):
         for cube in ('Cube 1', 'Cube 2'):
             nm = (r.get(f'{cube} name') or '').strip()
             if nm:
-                k = fnum(r.get(f'{cube} cells counted')); n = rec['total_counted']
+                k = _nonneg_fnum(r.get(f'{cube} cells counted')); n = rec['total_counted']
                 lo, hi = wilson(k, n)
                 prefix = cube.lower().replace(' ', '')
                 rec.update({
                     f'{prefix}_name': nm,
-                    f'{prefix}_pct': fnum(r.get(f'{cube} (%)')),
+                    f'{prefix}_pct': _nonneg_fnum(r.get(f'{cube} (%)')),
                     f'{prefix}_counted': k,
                     f'{prefix}_ci_lo': lo,
                     f'{prefix}_ci_hi': hi,
                 })
-        c = cloud(path)
         if c:
             rec['objects_in_json'] = c['n_objects']; rec['clumped_objects'] = c['n_clumped']
-            if 'k_pos' in c:
-                rec['json_pos'] = c['k_pos']
-                rec['pos_pct_nonclumped'] = 100 * c['k_pos_nonclumped'] / c['n_nonclumped'] if c['n_nonclumped'] else float('nan')
-                rec['effective_gate'] = c['effective_gate']
+            c1_info = c.get('cubes', {}).get(rec.get('cube1_name')) or c
+            if 'k_pos' in c1_info:
+                rec['json_pos'] = c1_info['k_pos']
+                rec['pos_pct_nonclumped'] = 100 * c1_info['k_pos_nonclumped'] / c1_info['n_nonclumped'] if c1_info['n_nonclumped'] else float('nan')
+                rec['effective_gate'] = c1_info['effective_gate']
+            if rec.get('cube2_name') and rec['cube2_name'] in c.get('cubes', {}):
+                c2_info = c['cubes'][rec['cube2_name']]
+                rec['json_pos_cube2'] = c2_info['k_pos']
             rec['_cloud'] = c
         rec['group'] = default_group(name)
         recs.append(rec)
@@ -167,7 +202,7 @@ def limits(r, base):
     """A concentration as (value, bound). Clumps and very dense samples are undercounted, so the value is a lower
     limit; under 1e5 per ml the instrument cannot resolve it, so 1e5 is the upper limit. The range is about all
     cells in the chamber, so few live cells in a normal sample are still a measurement."""
-    if not math.isfinite(r['total_per_ml']) or not math.isfinite(r[base]):
+    if not math.isfinite(r['total_per_ml']) or not math.isfinite(r[base]) or r['total_per_ml'] < 0 or r[base] < 0:
         return float('nan'), ''
     if r['total_per_ml'] < 1e5:
         if base == 'live_per_ml' and r['live_per_ml'] == 0 and r.get('live_counted') == 0:
@@ -214,12 +249,9 @@ def record(rec, recs, groups, seed_cells):
                 rec.metric(f'fluorescent_objects_{cube}_pooled', g[f'{cube}_pooled_pct'], '%', sample=name,
                            denominator=g[f'_{cube}_pooled_n'])
         if seed_cells:
-            base = 'live_per_ml' if math.isfinite(g['live_per_ml']) else 'total_per_ml'
-            pairs = [limits(r, base) for r in rr if math.isfinite(r[base])]
-            v, op = osi_run.mean_bound([p[0] for p in pairs], [p[1] for p in pairs])
-            rec.metric('seeding_volume', seed_cells / v * 1000 if (math.isfinite(v) and v > 0) else None, 'uL', sample=name,
-                       bound=osi_run.FLIP[op], claim='estimate',
-                       missing=['reads inside the accurate range'] if op == '~' else ())
+            rec.metric('seeding_volume', g['ul_for_seed'], 'uL', sample=name,
+                       bound=g.get('ul_for_seed_bound') or '', claim='estimate',
+                       missing=['reads inside the accurate range'] if g.get('ul_for_seed_status') == 'refused' else ())
     rec.table('reads.csv')
     rec.table('groups.csv', 'grouped')
 
@@ -262,8 +294,17 @@ def run(paths, group_regex=None, seed_cells=None, outdir='cell_count_out', plots
             warn.append(f"{r['sample']}: no viability stain in this read; live/dead and viability not measured"
                         + ("; seeding uses total cells" if seed_cells else ''))
         if seed_cells:
-            base = r['live_per_ml'] if r['viability_measured'] else r['total_per_ml']
-            r['ul_for_seed'] = seed_cells / base * 1000 if (math.isfinite(base) and base > 0) else float('nan')
+            base_key = 'live_per_ml' if r['viability_measured'] else 'total_per_ml'
+            v_lim, op_lim = limits(r, base_key)
+            seed_op_r = osi_run.FLIP[op_lim]
+            if seed_op_r == '~' or not (math.isfinite(v_lim) and v_lim > 0):
+                r['ul_for_seed'] = None
+                r['ul_for_seed_bound'] = None
+                r['ul_for_seed_status'] = 'refused'
+            else:
+                r['ul_for_seed'] = seed_cells / v_lim * 1000.0
+                r['ul_for_seed_bound'] = seed_op_r or None
+                r['ul_for_seed_status'] = 'bound' if seed_op_r else 'measured'
         if math.isfinite(r['total_counted']) and r['total_counted'] < 100:
             warn.append(f"{r['sample']}: only {r['total_counted']:.0f} cells counted (counting error ~{100/math.sqrt(max(r['total_counted'],1)):.0f}%)")
         if math.isfinite(r['aggregation_pct']) and r['aggregation_pct'] > 20:
@@ -305,8 +346,18 @@ def run(paths, group_regex=None, seed_cells=None, outdir='cell_count_out', plots
                 if len(measured) < len(rr):
                     warn.append(f"group {g}: {cube} measured in {len(measured)}/{len(rr)} reads; pooled over measured fluorescence reads only")
         if seed_cells:
-            base = row['live_per_ml'] if math.isfinite(row['live_per_ml']) else row['total_per_ml']
-            row['ul_for_seed'] = seed_cells / base * 1000 if (math.isfinite(base) and base > 0) else float('nan')
+            base_key = 'live_per_ml' if math.isfinite(row['live_per_ml']) else 'total_per_ml'
+            pairs = [limits(r, base_key) for r in rr if math.isfinite(r[base_key])]
+            v_g, op_g = osi_run.mean_bound([p[0] for p in pairs], [p[1] for p in pairs])
+            seed_op_g = osi_run.FLIP[op_g]
+            if seed_op_g == '~' or not (math.isfinite(v_g) and v_g > 0):
+                row['ul_for_seed'] = None
+                row['ul_for_seed_bound'] = None
+                row['ul_for_seed_status'] = 'refused'
+            else:
+                row['ul_for_seed'] = seed_cells / v_g * 1000.0
+                row['ul_for_seed_bound'] = seed_op_g or None
+                row['ul_for_seed_status'] = 'bound' if seed_op_g else 'measured'
         groups.append(row)
 
     record(rec, recs, groups, seed_cells)
@@ -320,7 +371,14 @@ def run(paths, group_regex=None, seed_cells=None, outdir='cell_count_out', plots
     if verbose:
         for g in public_groups:
             fl = f"  {g.get('cube1_pooled_pct', float('nan')):.1f}% fluor (95% CI {g.get('cube1_pooled_ci_lo', float('nan')):.1f}-{g.get('cube1_pooled_ci_hi', float('nan')):.1f})" if 'cube1_pooled_pct' in g else ''
-            sd = f"  {g['ul_for_seed']:.1f} µl for {seed_cells:g} cells (live if stained)" if seed_cells else ''
+            if seed_cells:
+                if g.get('ul_for_seed') is not None and math.isfinite(g['ul_for_seed']):
+                    b_pref = g.get('ul_for_seed_bound') or ''
+                    sd = f"  {b_pref}{g['ul_for_seed']:.1f} µl for {seed_cells:g} cells (live if stained)"
+                else:
+                    sd = f"  seeding refused for {seed_cells:g} cells (conflicting out-of-range reads)"
+            else:
+                sd = ''
             print(f"{g['group']:32s} n={g['n_reads']}  total {g['total_per_ml']:.3g}/ml  live {g['live_per_ml']:.3g}/ml  "
                   f"viab {g['viability_pct']:.1f}%{fl}{sd}")
         for x in warn:

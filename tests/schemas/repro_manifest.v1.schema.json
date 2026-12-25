@@ -236,7 +236,89 @@
                   }
                 ]
               }
-            }
+            },
+            "allOf": [
+              {
+                "if": {
+                  "properties": {
+                    "status": {
+                      "const": "measured"
+                    }
+                  },
+                  "required": [
+                    "status"
+                  ]
+                },
+                "then": {
+                  "properties": {
+                    "isCalibrated": {
+                      "const": true
+                    },
+                    "classification": {
+                      "const": "measured"
+                    },
+                    "umPerPx": {
+                      "type": "number",
+                      "exclusiveMinimum": 0
+                    }
+                  }
+                }
+              },
+              {
+                "if": {
+                  "properties": {
+                    "status": {
+                      "const": "bound"
+                    }
+                  },
+                  "required": [
+                    "status"
+                  ]
+                },
+                "then": {
+                  "properties": {
+                    "isCalibrated": {
+                      "const": true
+                    },
+                    "classification": {
+                      "const": "bound"
+                    },
+                    "umPerPx": {
+                      "type": "number",
+                      "exclusiveMinimum": 0
+                    }
+                  }
+                }
+              },
+              {
+                "if": {
+                  "properties": {
+                    "status": {
+                      "const": "refused"
+                    }
+                  },
+                  "required": [
+                    "status"
+                  ]
+                },
+                "then": {
+                  "properties": {
+                    "isCalibrated": {
+                      "const": false
+                    },
+                    "classification": {
+                      "enum": [
+                        "uncalibrated",
+                        "refused_non_image"
+                      ]
+                    },
+                    "umPerPx": {
+                      "const": null
+                    }
+                  }
+                }
+              }
+            ]
           }
         }
       }
@@ -396,7 +478,80 @@
             "type": "string",
             "pattern": "^[0-9a-f]{64}$"
           }
-        }
+        },
+        "allOf": [
+          {
+            "if": {
+              "properties": {
+                "calibrationStatus": {
+                  "const": "measured"
+                }
+              },
+              "required": [
+                "calibrationStatus"
+              ]
+            },
+            "then": {
+              "properties": {
+                "calibrationClassification": {
+                  "const": "measured"
+                },
+                "umPerPx": {
+                  "type": "number",
+                  "exclusiveMinimum": 0
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "calibrationStatus": {
+                  "const": "bound"
+                }
+              },
+              "required": [
+                "calibrationStatus"
+              ]
+            },
+            "then": {
+              "properties": {
+                "calibrationClassification": {
+                  "const": "bound"
+                },
+                "umPerPx": {
+                  "type": "number",
+                  "exclusiveMinimum": 0
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "calibrationStatus": {
+                  "const": "refused"
+                }
+              },
+              "required": [
+                "calibrationStatus"
+              ]
+            },
+            "then": {
+              "properties": {
+                "calibrationClassification": {
+                  "enum": [
+                    "uncalibrated",
+                    "refused_non_image"
+                  ]
+                },
+                "umPerPx": {
+                  "const": null
+                }
+              }
+            }
+          }
+        ]
       }
     },
     "outputs": {

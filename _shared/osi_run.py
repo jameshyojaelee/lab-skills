@@ -51,7 +51,9 @@ UUID7_RE = re.compile(r'^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-
 SHA256_RE = re.compile(r'^[0-9a-f]{64}$')
 MEDIA_TYPE_RE = re.compile(r'^[a-z0-9][a-z0-9.+-]*/[a-z0-9][a-z0-9.+-]*$')
 PLAIN_FINITE_NUM_RE = re.compile(r'^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$')
-FORMULA_TRIGGERS = ('=', '+', '-', '@', '\t', '\r')
+FORMULA_TRIGGERS = ('=', '+', '-', '@', '|', '\t', '\r', '\n', '\v', '\f')
+MAX_YAML_BYTES = 4 * 1024 * 1024
+MAX_YAML_NODES = 50_000
 ROLES = ('test', 'control_baseline', 'control_treatment', 'fmo', 'unstained', 'qc_anchor', 'excluded')
 
 ALLOWED_STUDY_KEYS = frozenset({'state', 'plan_sha256'})
@@ -111,7 +113,8 @@ def _is_int(v):
 
 
 def safe_csv_cell(v):
-    """Neutralize spreadsheet formula triggers (=, +, -, @, TAB, CR) while keeping finite numbers numeric."""
+    """Neutralize spreadsheet formula triggers (=, +, -, @, |, TAB, CR, LF, VT, FF, Unicode ws + trigger)
+    while keeping plain single-line finite numbers numeric."""
     if isinstance(v, np.generic):
         v = v.item()
     if v is None or isinstance(v, (int, float, bool)):
@@ -119,17 +122,29 @@ def safe_csv_cell(v):
     s = str(v)
     if not s:
         return s
-    stripped = s.lstrip(' ')
-    if s[0] in FORMULA_TRIGGERS or (stripped and stripped[0] in FORMULA_TRIGGERS):
-        candidate = s.strip()
-        if PLAIN_FINITE_NUM_RE.fullmatch(candidate):
-            try:
-                if math.isfinite(float(candidate)):
-                    return s
-            except ValueError:
-                pass
+    stripped = s.lstrip()
+    has_ctrl_ws = any(ch in s for ch in ('\r', '\n', '\t', '\v', '\f'))
+    if s[0] in FORMULA_TRIGGERS or ord(s[0]) < 0x20 or (stripped and stripped[0] in FORMULA_TRIGGERS):
+        if not has_ctrl_ws and ord(s[0]) >= 0x20:
+            candidate = s.strip()
+            if PLAIN_FINITE_NUM_RE.fullmatch(candidate):
+                try:
+                    if math.isfinite(float(candidate)):
+                        return s
+                except ValueError:
+                    pass
         return "'" + s
     return s
+
+
+def decode_text_bytes(raw):
+    """Decode instrument UTF-8 (with or without BOM) with Windows-1252 fallback."""
+    if raw.startswith(b'\xef\xbb\xbf'):
+        return raw.decode('utf-8-sig')
+    try:
+        return raw.decode('utf-8')
+    except UnicodeDecodeError:
+        return raw.decode('cp1252')
 
 
 def safe_csv_row(row):
@@ -361,7 +376,15 @@ def strict_json_loads(raw):
 
 
 class _StrictYamlLoader(yaml.SafeLoader):
-    pass
+    def __init__(self, stream):
+        super().__init__(stream)
+        self._constructed_node_count = 0
+
+    def construct_object(self, node, deep=False):
+        self._constructed_node_count += 1
+        if self._constructed_node_count > MAX_YAML_NODES:
+            raise SkillError('INVALID_ARGUMENT', f'YAML node/alias expansion exceeded limit ({MAX_YAML_NODES})')
+        return super().construct_object(node, deep=deep)
 
 
 def _construct_strict_yaml_mapping(loader, node, deep=False):
@@ -381,7 +404,12 @@ _StrictYamlLoader.add_constructor(yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG
 
 
 def parse_strict_yaml(text, source_name='config.yaml'):
-    """Parse YAML config strictly: top-level mapping required, duplicate or non-string/untrimmed keys fail closed."""
+    """Parse YAML config strictly: bounded size/aliases, top-level mapping, no duplicate or non-string keys."""
+    if isinstance(text, (bytes, bytearray)):
+        if len(text) > MAX_YAML_BYTES:
+            raise SkillError('INVALID_ARGUMENT', f'{source_name}: YAML size exceeds {MAX_YAML_BYTES} bytes')
+    elif isinstance(text, str) and len(text.encode('utf-8')) > MAX_YAML_BYTES:
+        raise SkillError('INVALID_ARGUMENT', f'{source_name}: YAML size exceeds {MAX_YAML_BYTES} bytes')
     try:
         doc = yaml.load(text, Loader=_StrictYamlLoader)
     except SkillError:
@@ -395,10 +423,14 @@ def parse_strict_yaml(text, source_name='config.yaml'):
 
 
 def load_strict_yaml(path):
-    """Read a regular non-symlink YAML file via O_NOFOLLOW and parse strictly."""
-    fh, _ = open_regular_nofollow(path)
+    """Read a regular non-symlink YAML file (<= 4 MiB) via O_NOFOLLOW and parse strictly."""
+    fh, size_b = open_regular_nofollow(path)
     with fh:
-        raw = fh.read()
+        if size_b > MAX_YAML_BYTES:
+            raise SkillError('INVALID_ARGUMENT', f'{os.path.basename(os.fspath(path))}: YAML size exceeds {MAX_YAML_BYTES} bytes')
+        raw = fh.read(MAX_YAML_BYTES + 1)
+    if len(raw) > MAX_YAML_BYTES:
+        raise SkillError('INVALID_ARGUMENT', f'{os.path.basename(os.fspath(path))}: YAML size exceeds {MAX_YAML_BYTES} bytes')
     try:
         text = raw.decode('utf-8')
     except UnicodeDecodeError as exc:
@@ -498,6 +530,15 @@ def check_design(d, require_inferential=False):
                 raise bad(f'sample {sid!r} technicalRepOf references unknown sampleId {rep!r}')
             if seen_samples[rep]['unitId'] != s['unitId']:
                 raise bad(f'sample {sid!r} technicalRepOf {rep!r} belongs to a different unitId')
+            if seen_samples[rep]['role'] == 'excluded':
+                raise bad(f'sample {sid!r} technicalRepOf {rep!r} cannot target an excluded sample')
+            visited = {sid}
+            cur = rep
+            while cur is not None:
+                if cur in visited:
+                    raise bad(f'sample {sid!r} participates in a technicalRepOf cycle')
+                visited.add(cur)
+                cur = seen_samples[cur].get('technicalRepOf')
 
     if d['unitVsCondition'] == 'nested' and any(len(c) > 1 for c in conditions.values()):
         raise bad('a unit appears under more than one condition; use crossed or fix unitId', 'DESIGN_CROSSED_CONFLICT')
@@ -506,6 +547,8 @@ def check_design(d, require_inferential=False):
     n_samples = sum(s['role'] != 'excluded' for s in samples)
     if n_samples == 0 or n_units == 0:
         raise bad('all samples are excluded; at least one active experimental unit is required')
+    if d['unitVsCondition'] == 'crossed' and not any(len(c) > 1 for c in conditions.values()):
+        raise bad('unitVsCondition is crossed, but no active unit appears under more than one condition; use nested or fix unitId')
     if require_inferential and n_units < 2:
         raise bad('inferential comparison requires at least 2 independent experimental units', 'DESIGN_INSUFFICIENT_UNITS')
 
@@ -718,13 +761,15 @@ class Run:
         self.controls = dict(present=[], missing=[])
         self.checks, self.metrics, self.tables, self.inputs, self.handles = [], [], [], [], {}
         existing_osi = os.path.join(self.outdir, 'run.osi.json')
-        if os.path.islink(existing_osi):
-            raise SkillError('INVALID_ARGUMENT', 'refusing symlinked run.osi.json in output directory')
-        try:        # reruns into the same folder are counted; the vault ledger is the full record
-            with open(existing_osi, encoding='utf-8') as fh:
-                self.attempt = int(json.load(fh)['attemptIndex']) + 1
-        except (OSError, ValueError, KeyError, TypeError):
-            self.attempt = 1
+        self.attempt = 1
+        if os.path.lexists(existing_osi):
+            fh_old, _ = open_regular_nofollow(existing_osi)
+            with fh_old:
+                raw_old = fh_old.read()
+            try:    # reruns into the same folder are counted; the vault ledger is the full record
+                self.attempt = max(1, int(strict_json_loads(raw_old)['attemptIndex']) + 1)
+            except (ValueError, KeyError, TypeError):
+                self.attempt = 1
         labstyle.forget(self.outdir)
 
     def handle(self, name):
@@ -858,7 +903,10 @@ class Run:
             if os.path.exists(full):
                 files.append(dict(file=n, sha256=sha256(full), mediaType=normalize_media_type(n)))
         env = self.envelope(files)
-        dump({**summary, 'studyState': self.state, 'design': self.design, 'calibration': self.calibration,
+        extra_ctrl_details = {}
+        if 'controls' in summary and summary['controls'] is not self.controls and summary['controls'] != self.controls:
+            extra_ctrl_details['control_details'] = summary['controls']
+        dump({**summary, **extra_ctrl_details, 'studyState': self.state, 'design': self.design, 'calibration': self.calibration,
               'controls': self.controls, 'qc': env['qc'], 'qcChecks': self.checks, 'metrics': self.metrics,
               'figures': figures, 'tables': self.tables, 'artifacts': files, 'inputs': self.inputs,
               'sampleHandles': {h: n for n, h in self.handles.items()}}, os.path.join(self.outdir, file))

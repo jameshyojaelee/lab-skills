@@ -36,12 +36,15 @@ HANDLE_SUFFIX_RE = re.compile(r'\[a_[0-9a-f]{12}\]$')
 CODE_STD_EFFICIENCY_DRIFT = 'DRIFT_STD_EFFICIENCY'
 CODE_STD_SLOPE_DRIFT = 'DRIFT_STD_SLOPE'
 CODE_STD_R2_DRIFT = 'DRIFT_STD_R2'
+CODE_STD_EFFICIENCY_OUT_OF_RANGE = 'BATCH_STD_EFFICIENCY_OUT_OF_RANGE'
+CODE_STD_R2_BELOW_THRESHOLD = 'BATCH_STD_R2_BELOW_THRESHOLD'
 CODE_NTC_CONTAMINATION = 'BATCH_NTC_CONTAMINATION'
 CODE_NTC_MISSING = 'BATCH_NTC_MISSING'
 CODE_CONTROL_FAILURE = 'BATCH_CONTROL_FAILURE'
 CODE_CALIBRATION_MIXED = 'DRIFT_CALIBRATION_MIXED'
 CODE_CALIBRATION_SCALE = 'DRIFT_CALIBRATION_SCALE'
 CODE_REPLICATE_CV_SPIKE = 'DRIFT_REPLICATE_CV_SPIKE'
+CODE_SIBLING_SUMMARY_CORRUPT = 'BATCH_SIBLING_SUMMARY_CORRUPT'
 
 DEFAULT_MAX_EFFICIENCY_DRIFT_PCT = 5.0
 DEFAULT_MAX_SLOPE_DRIFT = 0.15
@@ -175,9 +178,14 @@ def _extract_run_metrology(doc, run_dir):
     norm_findings = [_normalize_finding_key(f) for f in findings_list]
 
     local_summary = None
+    sibling_error = None
     for sname in ('summary.json', 'qc.json', 'recount_summary.json', 'provenance.json'):
         if os.path.lexists(os.path.join(run_dir, sname)):
-            local_summary = _read_optional_sibling_json(run_dir, sname)
+            try:
+                local_summary = _read_optional_sibling_json(run_dir, sname)
+            except Exception as exc:
+                err_txt = exc.message if isinstance(exc, SkillError) else str(exc)
+                sibling_error = f'{sname}: {str(err_txt).splitlines()[0][:160]}'
             break
 
     # 1. Standard curve metrics (efficiency %, slope, R2)
@@ -312,7 +320,12 @@ def _extract_run_metrology(doc, run_dir):
                 if isinstance(sb, dict) and osi_run._is_real_number(sb.get('per_bead_cv')):
                     single_bead_cvs_pct.append(float(sb['per_bead_cv']) * 100.0)
         if isinstance(local_summary.get('bulk'), dict):
-            bulk_cvs = _read_optional_bulk_cvs(run_dir)
+            try:
+                bulk_cvs = _read_optional_bulk_cvs(run_dir)
+            except Exception as exc:
+                err_txt = exc.message if isinstance(exc, SkillError) else str(exc)
+                sibling_error = sibling_error or f'bulk.csv: {str(err_txt).splitlines()[0][:160]}'
+                bulk_cvs = []
             if bulk_cvs:
                 rep_cvs_pct.extend(bulk_cvs)
             else:
@@ -346,6 +359,7 @@ def _extract_run_metrology(doc, run_dir):
         rep_cq_sds=rep_cq_sds,
         single_bead_cvs_pct=single_bead_cvs_pct,
         flagged_rep_finding=flagged_rep_finding,
+        sibling_error=sibling_error,
     )
 
 
@@ -371,8 +385,26 @@ def _detect_cross_run_drift(valid_entries):
     if not valid_entries:
         return findings
 
-    # 1. Standard-curve slope / efficiency / R2 drift
+    # 1. Standard-curve slope / efficiency / R2 drift + batch-wide out-of-range degradation
     eff_pairs = [(e['run_label'], e['meta']['eff_pct']) for e in valid_entries if e['meta']['eff_pct'] is not None]
+    out_of_range_eff = [(lbl, v) for lbl, v in eff_pairs if v < 90.0 or v > 110.0]
+    if out_of_range_eff:
+        findings.append(dict(
+            code=CODE_STD_EFFICIENCY_OUT_OF_RANGE,
+            severity='flagged',
+            category='standard_curve_qc',
+            affected_runs=sorted(lbl for lbl, _ in out_of_range_eff),
+            metric='standard_efficiency',
+            observed=dict(
+                min=round(min(v for _, v in out_of_range_eff), 4),
+                max=round(max(v for _, v in out_of_range_eff), 4),
+                accepted_range=[90.0, 110.0],
+            ),
+            message=(
+                f'Standard-curve efficiency outside [90%, 110%] in {len(out_of_range_eff)} run(s): '
+                f'{", ".join(sorted(lbl for lbl, _ in out_of_range_eff))}.'
+            ),
+        ))
     if len(eff_pairs) >= 2:
         vals = [v for _, v in eff_pairs]
         lo_v, hi_v = min(vals), max(vals)
@@ -425,6 +457,20 @@ def _detect_cross_run_drift(valid_entries):
             ))
 
     r2_pairs = [(e['run_label'], e['meta']['r2']) for e in valid_entries if e['meta']['r2'] is not None]
+    low_r2_runs = [(lbl, v) for lbl, v in r2_pairs if v < 0.99]
+    if low_r2_runs:
+        findings.append(dict(
+            code=CODE_STD_R2_BELOW_THRESHOLD,
+            severity='flagged',
+            category='standard_curve_qc',
+            affected_runs=sorted(lbl for lbl, _ in low_r2_runs),
+            metric='standard_r2',
+            observed=dict(
+                min=round(min(v for _, v in low_r2_runs), 5),
+                threshold=0.99,
+            ),
+            message=f'Standard-curve R2 < 0.99 in {len(low_r2_runs)} run(s): {", ".join(sorted(lbl for lbl, _ in low_r2_runs))}.',
+        ))
     if len(r2_pairs) >= 2:
         vals = [v for _, v in r2_pairs]
         lo_r, hi_r = min(vals), max(vals)
@@ -622,6 +668,18 @@ def _detect_cross_run_drift(valid_entries):
                 cq_sd_threshold_cycles=DEFAULT_MAX_CQ_SD_CYCLES,
             ),
             message=f'Replicate CV / Cq SD spike detected in {len(cv_spike_runs)} run(s): {", ".join(sorted(cv_spike_runs))}.',
+        ))
+
+    sibling_corrupt_runs = sorted(e['run_label'] for e in valid_entries if e['meta'].get('sibling_error'))
+    if sibling_corrupt_runs:
+        findings.append(dict(
+            code=CODE_SIBLING_SUMMARY_CORRUPT,
+            severity='flagged',
+            category='artifact_integrity',
+            affected_runs=sibling_corrupt_runs,
+            metric='sibling_summary',
+            observed=dict(n_affected=len(sibling_corrupt_runs)),
+            message=f'Corrupt or non-regular optional sibling summary/table in {len(sibling_corrupt_runs)} run(s): {", ".join(sibling_corrupt_runs)}.',
         ))
 
     findings.sort(key=lambda f: f['code'])
@@ -858,9 +916,14 @@ def run(paths, outdir='batch_qc_out', fail_on_invalid=False):
         osi_run.validate_envelope(batch_env)
     osi_run.dump(batch_env, osi_path)
 
-    # Emit deterministic repro_manifest.json (0600) covering all valid runs + batch rollup outputs
+    # Emit deterministic repro_manifest.json (0600) covering clean valid runs + batch rollup outputs
+    manifest_runs = [
+        (e['run_dir'], e['run_label'])
+        for e in valid_entries
+        if not e['meta'].get('sibling_error')
+    ]
     repro_manifest.build_for_batch(
-        [(e['run_dir'], e['run_label']) for e in valid_entries],
+        manifest_runs,
         outdir_abs,
     )
     return summary, batch_env

@@ -468,14 +468,38 @@ def forget(outdir):
         del _SAVED[stem]
 
 
+_MACOS_ROOT_SYMLINKS = frozenset({
+    ('/var', 'private/var'),
+    ('/tmp', 'private/tmp'),
+    ('/etc', 'private/etc'),
+})
+
+
+def _check_no_symlink_ancestors(path):
+    p = os.path.abspath(os.fspath(path))
+    parts = [seg for seg in p.split(os.sep) if seg]
+    cur = os.sep
+    for idx, seg in enumerate(parts):
+        cur = os.path.join(cur, seg)
+        if os.path.islink(cur):
+            if idx == 0:
+                try:
+                    if (cur, os.readlink(cur)) in _MACOS_ROOT_SYMLINKS:
+                        continue
+                except OSError:
+                    pass
+            raise ValueError(f'refusing to write figure output through symlink: {os.path.basename(cur)}')
+    return p
+
+
 def _atomic_write_file(path, payload, mode=0o600):
-    target = os.path.abspath(os.fspath(path))
+    target = _check_no_symlink_ancestors(path)
     parent = os.path.dirname(target)
-    if os.path.islink(target) or (parent and os.path.islink(parent)):
-        raise ValueError(f'refusing to write figure output through symlink: {os.path.basename(target)}')
     if os.path.lexists(target) and not stat.S_ISREG(os.lstat(target).st_mode):
         raise ValueError(f'refusing to overwrite non-regular figure output: {os.path.basename(target)}')
-    os.makedirs(parent, exist_ok=True)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+        _check_no_symlink_ancestors(parent)
     tmp_path = os.path.join(parent, f'.{os.path.basename(target)}.tmp.{os.getpid()}.{secrets.token_hex(6)}')
     fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_NOFOLLOW', 0), mode)
     try:
