@@ -342,13 +342,13 @@ def redact_paths_in_text(text):
 
 
 def sanitize_label(label):
-    """Return a clean NFC-normalized, control-char-free, path-free label (<= 512 chars)."""
+    """Return a clean NFC-normalized, control-char-free (C0+C1), path-free label (<= 512 chars)."""
     if not isinstance(label, str):
         label = str(label)
     if any(0xD800 <= ord(ch) <= 0xDFFF for ch in label):
         raise SkillError('INVALID_ARGUMENT', 'label contains a forbidden lone UTF-16 surrogate')
     cleaned = redact_paths_in_text(label)
-    cleaned = ''.join(ch for ch in cleaned if ord(ch) >= 0x20 and ord(ch) != 0x7F)
+    cleaned = ''.join(ch for ch in cleaned if unicodedata.category(ch) != 'Cc')
     cleaned = unicodedata.normalize('NFC', cleaned).strip()
     if len(cleaned) > 512:
         cleaned = cleaned[:512]
@@ -587,6 +587,7 @@ def _check_component_name(name, where='fileName'):
         or name.strip() != name
         or len(name) > 255
         or not FILENAME_RE.fullmatch(name)
+        or any(unicodedata.category(ch) == 'Cc' for ch in name)
     ):
         raise ValueError(f'handoff.v2 validation failed: invalid {where} {name!r}')
     if name.lower() in ('envelope.json', 'handoff.json'):
@@ -641,8 +642,13 @@ def validate_handoff_envelope(doc):
         fail(f'mimeType invalid: {doc.get("mimeType")!r}')
 
     label = doc['label']
-    if not isinstance(label, str) or len(label) > 512 or not LABEL_RE.fullmatch(label):
-        fail('label must be a control-char-free string <= 512 chars')
+    if (
+        not isinstance(label, str)
+        or len(label) > 512
+        or not LABEL_RE.fullmatch(label)
+        or any(unicodedata.category(ch) == 'Cc' for ch in label)
+    ):
+        fail('label must be a control-char-free (C0+C1) string <= 512 chars')
     if not unicodedata.is_normalized('NFC', label):
         fail('label must be Unicode NFC normalized')
 
@@ -1286,12 +1292,20 @@ def export_handoff_bundle(
 
     if os.path.isabs(str(payload_file)):
         src_path = osi_run.check_no_symlink_ancestors(payload_file)
+        if os.path.dirname(src_path) != ctx['run_dir']:
+            raise SkillError(
+                'INVALID_ARGUMENT',
+                'payload_file must be strictly confined directly inside run_dir',
+            )
         file_name = os.path.basename(src_path)
     else:
-        if os.path.basename(str(payload_file)) != str(payload_file):
+        raw_name = str(payload_file)
+        if os.path.basename(raw_name) != raw_name or raw_name in ('', '.', '..'):
             raise SkillError('INVALID_ARGUMENT', f'payload_file must be a plain filename inside run_dir: {payload_file!r}')
-        file_name = str(payload_file)
-        src_path = os.path.join(ctx['run_dir'], file_name)
+        file_name = raw_name
+        src_path = osi_run.check_no_symlink_ancestors(os.path.join(ctx['run_dir'], file_name))
+        if os.path.dirname(src_path) != ctx['run_dir']:
+            raise SkillError('INVALID_ARGUMENT', 'payload_file must be strictly confined directly inside run_dir')
 
     contract, mime_type, consumer = _infer_contract_and_consumer(
         file_name, payload_contract=payload_contract, to_app=to_app
@@ -1455,12 +1469,15 @@ def verify_handoff_bundle(bundle_dir, *, expected_consumer=None, check_csv_safet
     if stat.S_ISLNK(st_b.st_mode) or not stat.S_ISDIR(st_b.st_mode):
         raise SkillError('INVALID_ARGUMENT', f'handoff bundle must be a regular directory: {os.path.basename(b_abs)}')
 
-    # Refuse any symlink or non-regular/non-dir entry at top level of bundle_dir
+    # Refuse unexpected entries, symlinks, or non-regular/non-dir entries at top level of bundle_dir
+    allowed_top = {'envelope.json', 'payload', 'receipts'}
     for top_entry in sorted(os.listdir(b_abs)):
         tp = os.path.join(b_abs, top_entry)
         st_t = os.lstat(tp)
         if stat.S_ISLNK(st_t.st_mode):
             raise SkillError('HANDOFF_TAMPERED', f'refusing symlinked entry in handoff bundle: {top_entry}')
+        if top_entry not in allowed_top:
+            raise SkillError('HANDOFF_TAMPERED', f'unexpected entry in handoff bundle: {top_entry}')
         if not (stat.S_ISREG(st_t.st_mode) or stat.S_ISDIR(st_t.st_mode)):
             raise SkillError('HANDOFF_TAMPERED', f'refusing non-regular entry in handoff bundle: {top_entry}')
 
@@ -1514,12 +1531,30 @@ def verify_handoff_bundle(bundle_dir, *, expected_consumer=None, check_csv_safet
             if stat.S_ISLNK(st_r.st_mode) or not stat.S_ISREG(st_r.st_mode):
                 raise SkillError('HANDOFF_TAMPERED', f'non-regular or symlinked receipt refused: {rname}')
 
+    contract = env_doc['payloadContract']
+    if contract.startswith('osi.panel.svg'):
+        raise SkillError(
+            'UNSUPPORTED_CONTRACT',
+            f'{contract} verification requires the osi-core SVG firewall and is refused fail-closed',
+        )
+
+    expected_size = env_doc['sizeBytes']
+    if contract == 'osi.panel.png/1' and expected_size > MAX_PNG_BYTES:
+        raise SkillError('HANDOFF_TAMPERED', f'PNG sizeBytes {expected_size} exceeds MAX_PNG_BYTES')
+
     payload_path = os.path.join(payload_dir, file_name)
-    payload_bytes = _read_regular_bounded(payload_path, MAX_HANDOFF_BYTES)
-    if len(payload_bytes) != env_doc['sizeBytes']:
+    fh_p, stat_size = osi_run.open_regular_nofollow(payload_path)
+    with fh_p:
+        if stat_size != expected_size:
+            raise SkillError(
+                'HANDOFF_TAMPERED',
+                f'payload sizeBytes mismatch: expected {expected_size}, got {stat_size}',
+            )
+        payload_bytes = fh_p.read(expected_size + 1)
+    if len(payload_bytes) != expected_size:
         raise SkillError(
             'HANDOFF_TAMPERED',
-            f'payload sizeBytes mismatch: expected {env_doc["sizeBytes"]}, got {len(payload_bytes)}',
+            f'payload sizeBytes mismatch: expected {expected_size}, got {len(payload_bytes)}',
         )
 
     actual_raw_sha = hashlib.sha256(payload_bytes).hexdigest()
@@ -1529,7 +1564,6 @@ def verify_handoff_bundle(bundle_dir, *, expected_consumer=None, check_csv_safet
             f'payload rawSha256 mismatch: expected {env_doc["rawSha256"]}, got {actual_raw_sha}',
         )
 
-    contract = env_doc['payloadContract']
     computed_clean_sha = None
 
     if contract == 'osi.panel.png/1':
@@ -1553,8 +1587,6 @@ def verify_handoff_bundle(bundle_dir, *, expected_consumer=None, check_csv_safet
                 raise SkillError('HANDOFF_TAMPERED', 'calibration.renderedWidthPx does not match PNG IHDR width')
             if 'renderedHeightPx' in cal and cal['renderedHeightPx'] != png_h:
                 raise SkillError('HANDOFF_TAMPERED', 'calibration.renderedHeightPx does not match PNG IHDR height')
-    elif contract.startswith('osi.panel.svg'):
-        computed_clean_sha = env_doc['cleanSha256']
     else:
         expected_clean = env_doc.get('cleanSha256')
         if expected_clean is not None and expected_clean != actual_raw_sha:

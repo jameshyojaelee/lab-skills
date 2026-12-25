@@ -778,3 +778,92 @@ def test_cli_export_handoff_and_verify(tmp_path):
     assert pf_ok.returncode == 0, pf_ok.stderr
     assert json.loads(pf_ok.stdout)['bundles'][0]['qcOverrideRecorded'] is True
     assert osi_handoff.verify_handoff_bundle(str(flat_bundle))['valid'] is True
+
+
+# ------------------------------------------------------------------ 11. Gate A Prosecutor P0/P1 regressions
+def test_p0_svg_contract_fails_closed_on_verify_even_with_forged_clean_sha(tmp_path):
+    """P0 regression: forged osi.panel.svg/1 or osi.panel.svg-raster/1 XSS bundles must NEVER verify as valid."""
+    xss_svg = b'<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>'
+    raw_sha = hashlib.sha256(xss_svg).hexdigest()
+    for contract in ('osi.panel.svg/1', 'osi.panel.svg-raster/1'):
+        bdir = tmp_path / f'svg_bundle_{contract.replace("/", "_").replace(".", "_")}'
+        (bdir / 'payload').mkdir(parents=True)
+        (bdir / 'receipts').mkdir(parents=True)
+        (bdir / 'payload' / 'panel.svg').write_bytes(xss_svg)
+        env = {
+            'schemaVersion': 'osi-handoff-v2',
+            'handoffId': '11111111-1111-4111-8111-111111111111',
+            'fromApp': 'lab-skills',
+            'toApp': 'figsmith',
+            'payloadContract': contract,
+            'mimeType': 'image/svg+xml',
+            'label': 'forged svg',
+            'artifactId': osi_run.uuid7(),
+            'fileName': 'panel.svg',
+            'sizeBytes': len(xss_svg),
+            'rawSha256': raw_sha,
+            'cleanSha256': '0' * 64,
+            'provenance': {'sourceSha256': raw_sha, 'rawInputSha256s': [raw_sha]},
+            'createdAtIso': '2026-12-25T17:00:00Z',
+        }
+        (bdir / 'envelope.json').write_bytes(osi_handoff.canonical_json_bytes(env))
+        _skill_error('UNSUPPORTED_CONTRACT', osi_handoff.verify_handoff_bundle, str(bdir))
+
+
+def test_p1_export_handoff_bundle_confines_absolute_payload_to_run_dir(tmp_path):
+    """P1 regression: export_handoff_bundle must refuse absolute payload_file outside run_dir."""
+    run_dir = tmp_path / 'run'
+    _make_minimal_run(run_dir)
+    outside = tmp_path / 'outside_secret.csv'
+    outside.write_text('secret,val\npatient,1\n', encoding='utf-8')
+    sub_dir = run_dir / 'nested'
+    sub_dir.mkdir()
+    nested = sub_dir / 'sub.csv'
+    nested.write_text('a,b\n1,2\n', encoding='utf-8')
+
+    # Outside host file refused
+    _skill_error(
+        'INVALID_ARGUMENT',
+        osi_handoff.export_handoff_bundle,
+        str(run_dir), str(outside), str(tmp_path / 'b_out'),
+    )
+    # Nested subdirectory file refused
+    _skill_error(
+        'INVALID_ARGUMENT',
+        osi_handoff.export_handoff_bundle,
+        str(run_dir), str(nested), str(tmp_path / 'b_nested'),
+    )
+    # Absolute path pointing directly to a regular file inside run_dir is allowed
+    ok = osi_handoff.export_handoff_bundle(str(run_dir), str(run_dir / 'bulk.csv'), str(tmp_path / 'b_ok'))
+    assert osi_handoff.verify_handoff_bundle(ok['bundleDir'])['valid'] is True
+
+
+def test_p1_c1_control_chars_unexpected_top_files_and_capped_size_read(tmp_path):
+    """P1 regression: C1 control chars (U+0080..U+009F) stripped/rejected; unexpected top-level files
+    and oversized payload-vs-sizeBytes mismatches rejected cleanly."""
+    # C1 controls stripped by sanitize_label and rejected by validate_handoff_envelope
+    assert osi_handoff.sanitize_label('Panel\u0085A\u009fB') == 'PanelAB'
+
+    run_dir = tmp_path / 'run'
+    _make_minimal_run(run_dir)
+    bdir = tmp_path / 'bundle'
+    res = osi_handoff.export_handoff_bundle(str(run_dir), 'bulk.csv', str(bdir))
+
+    for bad_c1 in ('Panel\u0085A', 'Panel\u0080A', 'Panel\u009fA'):
+        with pytest.raises(ValueError, match='control-char-free'):
+            osi_handoff.validate_handoff_envelope(dict(res['envelope'], label=bad_c1))
+        with pytest.raises(ValueError, match='invalid fileName'):
+            osi_handoff.validate_handoff_envelope(dict(res['envelope'], fileName=f'{bad_c1}.csv'))
+
+    # Unexpected top-level file in bundle_dir rejected
+    (bdir / 'rogue.txt').write_text('smuggled', encoding='utf-8')
+    _skill_error('HANDOFF_TAMPERED', osi_handoff.verify_handoff_bundle, str(bdir))
+    (bdir / 'rogue.txt').unlink()
+
+    # Oversized payload file vs small sizeBytes fails immediately on stat_size check without reading 512 MiB
+    orig_payload = (bdir / 'payload' / 'bulk.csv').read_bytes()
+    (bdir / 'payload' / 'bulk.csv').write_bytes(orig_payload + b'X' * 1024)
+    _skill_error('HANDOFF_TAMPERED', osi_handoff.verify_handoff_bundle, str(bdir))
+    (bdir / 'payload' / 'bulk.csv').write_bytes(orig_payload)
+
+    assert osi_handoff.verify_handoff_bundle(str(bdir))['valid'] is True
