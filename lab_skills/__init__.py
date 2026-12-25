@@ -16,15 +16,17 @@ SCRIPTS = {      # module -> skill folder (None = shared CLI script in _shared/)
     'gel_quant': 'gel-quant', 'qpcr_quant': 'qpcr-quant', 'tapestation_qc': 'tapestation-qc',
     'library_quant': 'library-quant', 'cq_qc': 'library-quant',
     'cell_count': 'cell-count', 'cell_count_timecourse': 'cell-count', 'image_recount': 'cell-count',
-    'batch_qc_summary': None, 'repro_manifest': None,
+    'batch_qc_summary': None, 'repro_manifest': None, 'export_handoff': None,
 }
-SHARED = ('labstyle', 'osi_run', 'batch_qc_summary', 'repro_manifest')
+_SHARED_ALIASES = {'export_handoff': 'osi_handoff'}
+SHARED = ('labstyle', 'osi_run', 'batch_qc_summary', 'repro_manifest', 'osi_handoff')
 
 
 def script_path(name):
     skill = SCRIPTS[name]
     if skill is None:
-        return os.path.join(ROOT, '_shared', name + '.py')
+        mod = _SHARED_ALIASES.get(name, name)
+        return os.path.join(ROOT, '_shared', mod + '.py')
     return os.path.join(ROOT, 'skills', skill, 'scripts', name + '.py')
 
 
@@ -34,4 +36,4 @@ def __getattr__(name):
     folder = os.path.dirname(script_path(name)) if name in SCRIPTS else os.path.join(ROOT, '_shared')
     if folder not in sys.path:
         sys.path.append(folder)
-    return importlib.import_module(name)
+    return importlib.import_module(_SHARED_ALIASES.get(name, name))

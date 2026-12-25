@@ -24,6 +24,7 @@ dependencies = [
 lab-skills = "lab_skills.__main__:main"
 batch-qc-summary = "lab_skills.__main__:main_batch_qc"
 repro-manifest = "lab_skills.__main__:main_repro_manifest"
+export-handoff = "lab_skills.__main__:main_export_handoff"
 
 [dependency-groups]
 dev = ["pytest>=8", "jsonschema>=4.18"]

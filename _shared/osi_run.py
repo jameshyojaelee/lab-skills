@@ -117,6 +117,8 @@ def safe_csv_cell(v):
     while keeping plain single-line finite numbers numeric."""
     if isinstance(v, np.generic):
         v = v.item()
+    if isinstance(v, float) and not math.isfinite(v):
+        return ''
     if v is None or isinstance(v, (int, float, bool)):
         return v
     s = str(v)

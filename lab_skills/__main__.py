@@ -42,5 +42,12 @@ def main_repro_manifest():
     runpy.run_path(path, run_name='__main__')
 
 
+def main_export_handoff():
+    path = script_path('export_handoff')
+    sys.argv = [path] + sys.argv[1:]
+    sys.path.insert(0, os.path.dirname(path))
+    runpy.run_path(path, run_name='__main__')
+
+
 if __name__ == '__main__':
     main()
