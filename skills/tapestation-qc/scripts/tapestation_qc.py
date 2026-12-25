@@ -32,6 +32,7 @@ CANDIDATE_TICKS = (15, 25, 50, 100, 200, 300, 500, 700, 1000, 1500, 2000, 3000, 
 
 # ------------------------------------------------------------------ reading
 def find(run_dir, suffix, required=True):
+    osi_run.check_no_symlink_ancestors(run_dir)
     if not os.path.isdir(run_dir):
         raise SkillError('NOT_FOUND', f'run directory not found: {os.path.basename(os.path.abspath(run_dir))}')
     hits = sorted(f for f in os.listdir(run_dir) if f.endswith(suffix))
@@ -45,8 +46,9 @@ def find(run_dir, suffix, required=True):
 
 
 def _read_decoded_text(path):
-    """Auto-detect UTF-8 BOM, UTF-8, or Agilent cp1252 CSV encoding."""
-    with open(path, 'rb') as fh:
+    """Auto-detect UTF-8 BOM, UTF-8, or Agilent cp1252 CSV encoding (refusing symlinks & FIFOs via O_NOFOLLOW)."""
+    fh, _ = osi_run.open_regular_nofollow(path)
+    with fh:
         raw = fh.read()
     if raw.startswith(b'\xef\xbb\xbf'):
         return raw.decode('utf-8-sig')
@@ -222,23 +224,25 @@ def norm_well(w):
 
 
 def read_sheet(path, required=False):
-    if not os.path.exists(path):
+    if not os.path.lexists(path):
         if required:
             raise SkillError('NOT_FOUND', f'sample sheet {os.path.basename(path)} not found')
         return {}
-    with open(path, newline='', encoding='utf-8-sig') as fh:
-        rd = csv.DictReader(fh)
-        gone = {'Well', 'Sample_Name'} - set(rd.fieldnames or [])
-        if gone:
-            raise SkillError('INVALID_ARGUMENT', f'sample sheet: missing column(s) {", ".join(sorted(gone))}')
-        out = {}
-        for r in rd:
-            w = norm_well(r['Well'])
-            if not w:
-                continue
-            if w in out:
-                raise SkillError('INVALID_ARGUMENT', f'sample sheet: well {w} is listed twice')
-            out[w] = r
+    fh, _ = osi_run.open_regular_nofollow(path)
+    with fh:
+        text = fh.read().decode('utf-8-sig')
+    rd = csv.DictReader(io.StringIO(text, newline=''))
+    gone = {'Well', 'Sample_Name'} - set(rd.fieldnames or [])
+    if gone:
+        raise SkillError('INVALID_ARGUMENT', f'sample sheet: missing column(s) {", ".join(sorted(gone))}')
+    out = {}
+    for r in rd:
+        w = norm_well(r['Well'])
+        if not w:
+            continue
+        if w in out:
+            raise SkillError('INVALID_ARGUMENT', f'sample sheet: well {w} is listed twice')
+        out[w] = r
     return out
 
 
@@ -507,12 +511,22 @@ def record(rec, recs, peaks, sheet, confirmed, below):
 
 # ------------------------------------------------------------------ main
 def run(run_dir, sheet=None, region=(300, 600), below=200, outdir=None, plots=True):
+    if not isinstance(region, (list, tuple)) or len(region) != 2:
+        raise SkillError('INVALID_ARGUMENT', 'region must be two numbers [from_bp, to_bp]')
+    r_lo = float(osi_run.number(region[0], 'region[0]', positive=False))
+    r_hi = float(osi_run.number(region[1], 'region[1]', positive=True))
+    if r_lo < 0 or r_lo >= r_hi:
+        raise SkillError('INVALID_ARGUMENT', f'region bounds must satisfy 0 <= from_bp < to_bp, got [{r_lo:g}, {r_hi:g}]')
+    region = (r_lo, r_hi)
+    below = float(osi_run.number(below, 'below', positive=True))
+
     peaks = read_peaks(run_dir)
     regs = read_regions(run_dir)
     props = read_props(run_dir)
     outdir = outdir or os.path.join(run_dir, 'tapestation_qc')
     wells = sorted((w for w, i in peaks.items() if not is_ladder(w, i['desc'])), key=well_key)
-    sh = read_sheet(sheet or os.path.join(run_dir, 'sample_sheet.csv'), required=bool(sheet))
+    sheet_path = sheet or os.path.join(run_dir, 'sample_sheet.csv')
+    sh = read_sheet(sheet_path, required=bool(sheet))
     spelling = {norm_well(w): w for w in peaks}         # the sheet may say A01 or a1 for the run's A1
     sh = {spelling.get(w, w): r for w, r in sh.items()}
     status, why = attribution(sh, wells, peaks)
@@ -521,9 +535,12 @@ def run(run_dir, sheet=None, region=(300, 600), below=200, outdir=None, plots=Tr
         sh = {}             # nothing from an unconfirmed sheet reaches a table, a label or a gel bracket
     rec_ = osi_run.Run('tapestation_qc', outdir)
     os.makedirs(outdir, exist_ok=True)
-    for suffix in ('_compactPeakTable.csv', '_compactRegionTable.csv', '_Electropherogram.csv'):
-        if find(run_dir, suffix, required=False):
-            rec_.input(find(run_dir, suffix))
+    for suffix in ('_compactPeakTable.csv', '_compactRegionTable.csv', '_Electropherogram.csv', '_runProperties.csv'):
+        found_p = find(run_dir, suffix, required=False)
+        if found_p:
+            rec_.input(found_p)
+    if os.path.lexists(sheet_path):
+        rec_.input(sheet_path)
     recs, warns = [], []
     for w in wells:
         rec, wn = lane_qc(w, peaks[w], regs.get(w), region, below)
@@ -595,7 +612,7 @@ def draft_sheet(run_dir):
 
 
 def main():
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter, allow_abbrev=False)
     ap.add_argument('run_dir'); ap.add_argument('--sheet'); ap.add_argument('--outdir')
     ap.add_argument('--region', nargs=2, type=float, default=[300, 600])
     ap.add_argument('--below', type=float, default=200)

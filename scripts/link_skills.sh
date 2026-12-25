@@ -12,9 +12,30 @@
 #                  VS Code       ~/.copilot/skills  (GitHub Copilot)
 # Existing links are replaced; real folders with the same name are left alone and reported.
 set -euo pipefail
+POS_TARGETS=()
+PARSE_OPTS=1
+for arg in "$@"; do
+  if [ "$PARSE_OPTS" -eq 1 ]; then
+    case "$arg" in
+      -h|--help)
+        sed -n '2,13p' "$0"
+        exit 0
+        ;;
+      --)
+        PARSE_OPTS=0
+        continue
+        ;;
+      -*)
+        echo "error: unknown flag: $arg" >&2
+        exit 2
+        ;;
+    esac
+  fi
+  POS_TARGETS+=("$arg")
+done
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
-if [ $# -gt 0 ]; then
-  TARGETS=("$@")
+if [ ${#POS_TARGETS[@]} -gt 0 ]; then
+  TARGETS=("${POS_TARGETS[@]}")
 else
   TARGETS=("${CLAUDE_CONFIG_DIR:-$HOME/.claude}/skills" "$HOME/.codex/skills" "$HOME/.agents/skills")
   optional() {  # name, folder that shows the client is installed, skills folder

@@ -14,7 +14,7 @@ a parent folder (searched recursively), or a CSV file. Every CSV whose header st
 Outputs: reads.csv, groups.csv, summary.json, run.osi.json, counts.png, fluorescence.png (if any fluorescence),
 brightness.png (if Cloud.json present).
 """
-import argparse, csv, glob, json, math, os, re, sys
+import argparse, csv, glob, io, json, math, os, re, sys
 import numpy as np
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), '..', '..', '..', '_shared'))
@@ -48,14 +48,19 @@ def find_csvs(paths):
     """Every Countess CSV under the paths. A folder with images and no Countess CSV stops the run: skipping it would
     drop a sample without saying so. Earlier output folders of these scripts are skipped."""
     out = []
-    for i, p in enumerate(paths, start=1):
+    for i, raw_p in enumerate(paths, start=1):
+        p = osi_run.check_no_symlink_ancestors(raw_p)
         cands = [p] if os.path.isfile(p) else glob.glob(os.path.join(p, '**', '*.csv'), recursive=True)
         before = len(out)
         for c in cands:
+            if os.path.islink(c):
+                raise SkillError('INVALID_ARGUMENT', f'refusing to access symlink target: {os.path.basename(c)}')
             try:
-                with open(c, newline='', encoding='utf-8-sig') as fh:
-                    if fh.readline().startswith('Count ID'):
-                        out.append(c)
+                fh, _ = osi_run.open_regular_nofollow(c)
+                with fh:
+                    first_chunk = fh.read(256).decode('utf-8-sig')
+                if first_chunk.startswith('Count ID'):
+                    out.append(c)
             except UnicodeDecodeError:
                 pass
         if os.path.isdir(p) and len(out) == before:
@@ -74,10 +79,11 @@ def not_images(what):
 
 def cloud(csv_path):
     j = csv_path[:-4] + '_Cloud.json'
-    if not os.path.exists(j):
+    if not os.path.lexists(j):
         return None
-    with open(j, encoding='utf-8') as fh:
-        d = json.load(fh)
+    fh, _ = osi_run.open_regular_nofollow(j)
+    with fh:
+        d = osi_run.strict_json_loads(fh.read())
     res = {}
     for ct in d.get('CellTypeResults', []):
         cells = [c for c in ct.get('Cells', []) if c.get('IsValid', True)]
@@ -102,8 +108,9 @@ def cloud(csv_path):
 
 
 def read_one(path, default_group):
-    with open(path, newline='', encoding='utf-8-sig') as fh:
-        rows = list(csv.DictReader(fh))
+    fh, _ = osi_run.open_regular_nofollow(path)
+    with fh:
+        rows = list(csv.DictReader(io.StringIO(fh.read().decode('utf-8-sig'), newline='')))
     recs = []
     for r in rows:
         name = (r.get('Sample name') or '').strip() or os.path.basename(path)[:-4]
@@ -218,7 +225,7 @@ def record(rec, recs, groups, seed_cells):
 
 
 def main():
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter, allow_abbrev=False)
     ap.add_argument('paths', nargs='+'); ap.add_argument('--group-regex'); ap.add_argument('--seed-cells', type=float)
     ap.add_argument('--outdir', default='cell_count_out'); ap.add_argument('--no-plots', action='store_true')
     a = ap.parse_args()
@@ -226,8 +233,15 @@ def main():
 
 
 def run(paths, group_regex=None, seed_cells=None, outdir='cell_count_out', plots=True, verbose=False):
-    if group_regex:
-        rx = re.compile(group_regex)
+    if seed_cells is not None:
+        seed_cells = float(osi_run.number(seed_cells, 'seed_cells', positive=True))
+    if group_regex is not None:
+        try:
+            rx = re.compile(group_regex)
+        except re.error as exc:
+            raise SkillError('INVALID_ARGUMENT', f'invalid group_regex {group_regex!r}: {exc}') from None
+        if rx.groups < 1:
+            raise SkillError('INVALID_ARGUMENT', f'group_regex {group_regex!r} must contain at least one capture group')
         grp = lambda s: (rx.search(s).group(1) if rx.search(s) else s)
     else:
         grp = lambda s: re.sub(r'([_-](rep)?\d+)$', '', s, flags=re.I)

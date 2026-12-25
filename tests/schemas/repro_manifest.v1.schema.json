@@ -1,0 +1,459 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://openscienceinfra.com/schemas/repro_manifest.v1.schema.json",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schemaVersion",
+    "app",
+    "manifestDigest",
+    "environment",
+    "calibration",
+    "inputs",
+    "runs",
+    "outputs"
+  ],
+  "properties": {
+    "schemaVersion": {
+      "const": "repro_manifest.v1"
+    },
+    "app": {
+      "type": "string",
+      "minLength": 1
+    },
+    "manifestDigest": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "environment": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "pythonVersion",
+        "pythonImplementation",
+        "platform",
+        "labSkillsVersion",
+        "packages",
+        "labstyleStrict"
+      ],
+      "properties": {
+        "pythonVersion": {
+          "type": "string",
+          "minLength": 1
+        },
+        "pythonImplementation": {
+          "type": "string",
+          "minLength": 1
+        },
+        "platform": {
+          "type": "string",
+          "minLength": 1
+        },
+        "labSkillsVersion": {
+          "type": "string",
+          "minLength": 1
+        },
+        "packages": {
+          "type": "object",
+          "minProperties": 1,
+          "additionalProperties": false,
+          "patternProperties": {
+            "^[A-Za-z0-9_.-]+$": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "minLength": 1
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          }
+        },
+        "labstyleStrict": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "envValue",
+            "enforced",
+            "status"
+          ],
+          "properties": {
+            "envValue": {
+              "type": "string"
+            },
+            "enforced": {
+              "type": "boolean"
+            },
+            "status": {
+              "enum": [
+                "enforced",
+                "disabled"
+              ]
+            }
+          }
+        }
+      }
+    },
+    "calibration": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "summaryStatus",
+        "counts",
+        "records"
+      ],
+      "properties": {
+        "summaryStatus": {
+          "enum": [
+            "measured",
+            "bound",
+            "uncalibrated",
+            "mixed",
+            "refused"
+          ]
+        },
+        "counts": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "measured",
+            "bound",
+            "uncalibrated",
+            "refused"
+          ],
+          "properties": {
+            "measured": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "bound": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "uncalibrated": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "refused": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        },
+        "records": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "target",
+              "tool",
+              "status",
+              "isCalibrated",
+              "classification",
+              "umPerPx",
+              "source",
+              "originalUnit",
+              "missingReason"
+            ],
+            "properties": {
+              "target": {
+                "type": "string",
+                "minLength": 1,
+                "pattern": "^(?!/)(?!.*\\\\)(?!.*(?:^|/)\\.\\.?(/|$))\\S(?:.*\\S)?$"
+              },
+              "tool": {
+                "anyOf": [
+                  {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "status": {
+                "enum": [
+                  "measured",
+                  "bound",
+                  "refused"
+                ]
+              },
+              "isCalibrated": {
+                "type": "boolean"
+              },
+              "classification": {
+                "enum": [
+                  "measured",
+                  "bound",
+                  "uncalibrated",
+                  "refused_non_image"
+                ]
+              },
+              "umPerPx": {
+                "anyOf": [
+                  {
+                    "type": "number",
+                    "exclusiveMinimum": 0
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "source": {
+                "enum": [
+                  "ome_metadata",
+                  "tiff_tags",
+                  "user_confirmed",
+                  "adapter_converted",
+                  "missing"
+                ]
+              },
+              "originalUnit": {
+                "anyOf": [
+                  {
+                    "enum": [
+                      "um_per_px",
+                      "px_per_um"
+                    ]
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "missingReason": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    "inputs": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "name",
+          "format",
+          "mediaType",
+          "sha256",
+          "sizeBytes",
+          "source",
+          "runLabel"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "^(?!/)(?!.*\\\\)(?!.*(?:^|/)\\.\\.?(/|$))\\S(?:.*\\S)?$"
+          },
+          "format": {
+            "enum": [
+              "csv",
+              "tiff",
+              "scn",
+              "yaml",
+              "excel",
+              "json",
+              "other"
+            ]
+          },
+          "mediaType": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9.+-]*/[a-z0-9][a-z0-9.+-]*$"
+          },
+          "sha256": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          },
+          "sizeBytes": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 0
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "source": {
+            "enum": [
+              "disk_verified",
+              "run_record"
+            ]
+          },
+          "runLabel": {
+            "anyOf": [
+              {
+                "type": "string",
+                "minLength": 1,
+                "pattern": "^(?!/)(?!.*\\\\)(?!.*(?:^|/)\\.\\.?(/|$))\\S(?:.*\\S)?$"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        }
+      }
+    },
+    "runs": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "runLabel",
+          "runId",
+          "app",
+          "tool",
+          "studyState",
+          "attemptIndex",
+          "qcAuto",
+          "calibrationStatus",
+          "calibrationClassification",
+          "umPerPx",
+          "envelopeSha256"
+        ],
+        "properties": {
+          "runLabel": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "^(?!/)(?!.*\\\\)(?!.*(?:^|/)\\.\\.?(/|$))\\S(?:.*\\S)?$"
+          },
+          "runId": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+          },
+          "app": {
+            "type": "string",
+            "minLength": 1
+          },
+          "tool": {
+            "type": "string",
+            "minLength": 1
+          },
+          "studyState": {
+            "enum": [
+              "EXPLORATORY",
+              "LOCKED",
+              "UNBLINDED"
+            ]
+          },
+          "attemptIndex": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "qcAuto": {
+            "enum": [
+              "pass",
+              "flagged",
+              "failed"
+            ]
+          },
+          "calibrationStatus": {
+            "enum": [
+              "measured",
+              "bound",
+              "refused"
+            ]
+          },
+          "calibrationClassification": {
+            "enum": [
+              "measured",
+              "bound",
+              "uncalibrated",
+              "refused_non_image"
+            ]
+          },
+          "umPerPx": {
+            "anyOf": [
+              {
+                "type": "number",
+                "exclusiveMinimum": 0
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "envelopeSha256": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          }
+        }
+      }
+    },
+    "outputs": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "name",
+          "mediaType",
+          "sha256",
+          "sizeBytes",
+          "role",
+          "runLabel"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "^(?!/)(?!.*\\\\)(?!.*(?:^|/)\\.\\.?(/|$))\\S(?:.*\\S)?$"
+          },
+          "mediaType": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9.+-]*/[a-z0-9][a-z0-9.+-]*$"
+          },
+          "sha256": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          },
+          "sizeBytes": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "role": {
+            "enum": [
+              "envelope",
+              "summary",
+              "table",
+              "figure",
+              "caption",
+              "other"
+            ]
+          },
+          "runLabel": {
+            "anyOf": [
+              {
+                "type": "string",
+                "minLength": 1,
+                "pattern": "^(?!/)(?!.*\\\\)(?!.*(?:^|/)\\.\\.?(/|$))\\S(?:.*\\S)?$"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        }
+      }
+    }
+  }
+}

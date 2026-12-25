@@ -15,7 +15,7 @@ Per library:
   size-corrected nM = mean undiluted pM x standard size / library size / 1000
   fluorometric nM   = ng/ul x 1e6 / (660 x library size)  (if given), and the qPCR / fluorometric ratio
 """
-import argparse, csv, glob, math, os, re, sys
+import argparse, csv, glob, io, math, os, re, sys
 import numpy as np
 import yaml
 
@@ -25,6 +25,15 @@ import osi_run
 from osi_run import SkillError, number
 
 ROWS = 'ABCDEFGHIJKLMNOP'
+
+ALLOWED_LIB_TOP_KEYS = frozenset({
+    'export_dir', 'outdir', 'cq_file', 'ct_column',
+    'standards', 'ntc', 'libraries', 'study', 'design',
+})
+ALLOWED_LIB_STD_KEYS = frozenset({'size_bp', 'levels', 'pM', 'wells'})
+ALLOWED_LIB_STD_LEVEL_KEYS = frozenset({'pM', 'wells'})
+ALLOWED_LIB_ENTRY_KEYS = frozenset({'name', 'size_bp', 'fluorometric_ng_ul', 'dilutions'})
+ALLOWED_LIB_DILUTION_KEYS = frozenset({'fold', 'wells'})
 
 
 def norm_well(w):
@@ -56,22 +65,27 @@ def find(d, pattern):
 
 
 def read_cq(cfg, export_dir):
+    osi_run.check_no_symlink_ancestors(export_dir)
     p = cfg.get('cq_file')
     p = os.path.join(export_dir, p) if p else find(export_dir, '*Quantification Cq Results.csv')
     if p and p.endswith('.csv'):
+        fh, _ = osi_run.open_regular_nofollow(p)
+        with fh:
+            text = fh.read().decode('utf-8-sig')
         out = {}
-        with open(p, newline='', encoding='utf-8-sig') as fh:
-            for r in csv.DictReader(fh):
-                try:
-                    val = float(r['Cq'])
-                    out[norm_well(r['Well'])] = val if math.isfinite(val) else float('nan')
-                except (ValueError, KeyError, TypeError):
-                    out[norm_well(r.get('Well', ''))] = float('nan')
+        for r in csv.DictReader(io.StringIO(text, newline='')):
+            try:
+                val = float(r['Cq'])
+                out[norm_well(r['Well'])] = val if math.isfinite(val) else float('nan')
+            except (ValueError, KeyError, TypeError):
+                out[norm_well(r.get('Well', ''))] = float('nan')
         return out, p
     import pandas as pd   # QuantStudio .xls/.xlsx
     p = p or find(export_dir, '*.xls*')
-    if not p or not os.path.exists(p):
+    if not p or not os.path.lexists(p):
         raise SkillError('NOT_FOUND', 'no Cq CSV or QuantStudio Excel export found')
+    fh_xl, _ = osi_run.open_regular_nofollow(p)
+    fh_xl.close()
     raw = pd.read_excel(p, sheet_name='Results', header=None)
     hits = raw.index[raw[0].astype(str).str.strip() == 'Well']
     if not len(hits):
@@ -90,14 +104,16 @@ def read_melt(export_dir):
     p = find(export_dir, '*Melt Curve Peak Results.csv')
     out = {}
     if p:
-        with open(p, newline='', encoding='utf-8-sig') as fh:
-            for r in csv.DictReader(fh):
-                try:
-                    tm = float(r['Melt Temperature'])
-                    if math.isfinite(tm):
-                        out.setdefault(norm_well(r['Well']), []).append(tm)
-                except (ValueError, TypeError, KeyError):
-                    pass
+        fh, _ = osi_run.open_regular_nofollow(p)
+        with fh:
+            text = fh.read().decode('utf-8-sig')
+        for r in csv.DictReader(io.StringIO(text, newline='')):
+            try:
+                tm = float(r['Melt Temperature'])
+                if math.isfinite(tm):
+                    out.setdefault(norm_well(r['Well']), []).append(tm)
+            except (ValueError, TypeError, KeyError):
+                pass
     return out
 
 
@@ -105,10 +121,12 @@ def read_amp(export_dir):
     p = find(export_dir, '*Quantification Amplification Results*.csv')
     if not p:
         return None
-    with open(p, newline='', encoding='utf-8-sig') as fh:
-        rd = csv.reader(fh); hdr = next(rd)
-        ci = hdr.index('Cycle'); wells = [norm_well(h) for h in hdr[ci + 1:]]
-        rows = [r for r in rd if r and r[ci]]
+    fh, _ = osi_run.open_regular_nofollow(p)
+    with fh:
+        text = fh.read().decode('utf-8-sig')
+    rd = csv.reader(io.StringIO(text, newline='')); hdr = next(rd)
+    ci = hdr.index('Cycle'); wells = [norm_well(h) for h in hdr[ci + 1:]]
+    rows = [r for r in rd if r and r[ci]]
     cyc = np.array([float(r[ci]) for r in rows])
     return cyc, {w: np.array([float(r[ci + 1 + j]) for r in rows]) for j, w in enumerate(wells)}
 
@@ -129,17 +147,21 @@ def limits(per, fit):
 
 
 def _validate_config(cfg):
-    if not isinstance(cfg, dict) or not isinstance(cfg.get('standards'), dict):
-        raise SkillError('INVALID_ARGUMENT', 'config must contain a standards mapping')
+    osi_run.require_mapping_keys(cfg, 'config', ALLOWED_LIB_TOP_KEYS, required=('standards', 'libraries'))
+    for sk in ('export_dir', 'outdir', 'cq_file', 'ct_column'):
+        if sk in cfg and cfg[sk] is not None and (not isinstance(cfg[sk], str) or not cfg[sk].strip()):
+            raise SkillError('INVALID_ARGUMENT', f'config.{sk} must be a non-empty string')
     st = cfg['standards']
+    osi_run.require_mapping_keys(st, 'standards', ALLOWED_LIB_STD_KEYS)
     if st.get('size_bp') is not None:
         st['size_bp'] = float(number(st['size_bp'], 'standards.size_bp'))
     if 'levels' in st:
+        if 'pM' in st or 'wells' in st:
+            raise SkillError('INVALID_ARGUMENT', 'standards cannot mix levels with pM/wells')
         if not isinstance(st['levels'], list) or not st['levels']:
             raise SkillError('INVALID_ARGUMENT', 'standards.levels must be a non-empty list')
         for idx, lv in enumerate(st['levels']):
-            if not isinstance(lv, dict) or 'pM' not in lv or 'wells' not in lv:
-                raise SkillError('INVALID_ARGUMENT', f'standards.levels[{idx}] requires pM and wells')
+            osi_run.require_mapping_keys(lv, f'standards.levels[{idx}]', ALLOWED_LIB_STD_LEVEL_KEYS, required=('pM', 'wells'))
             lv['pM'] = float(number(lv['pM'], f'standards.levels[{idx}].pM'))
     elif 'pM' in st and 'wells' in st:
         if not isinstance(st['pM'], list) or not st['pM']:
@@ -152,8 +174,9 @@ def _validate_config(cfg):
     if not isinstance(libs, list) or not libs:
         raise SkillError('INVALID_ARGUMENT', 'libraries must be a non-empty list')
     for idx, s in enumerate(libs):
-        if not isinstance(s, dict) or not s.get('name'):
-            raise SkillError('INVALID_ARGUMENT', f'libraries[{idx}] requires name')
+        osi_run.require_mapping_keys(s, f'libraries[{idx}]', ALLOWED_LIB_ENTRY_KEYS, required=('name', 'size_bp', 'dilutions'))
+        if not isinstance(s['name'], str) or not s['name'].strip():
+            raise SkillError('INVALID_ARGUMENT', f'libraries[{idx}].name must be a non-empty string')
         where = f"libraries.{s['name']}"
         s['size_bp'] = float(number(s.get('size_bp'), f'{where}.size_bp'))
         if s.get('fluorometric_ng_ul') is not None:
@@ -162,8 +185,7 @@ def _validate_config(cfg):
         if not isinstance(dils, list) or not dils:
             raise SkillError('INVALID_ARGUMENT', f'{where}.dilutions must be a non-empty list')
         for didx, d in enumerate(dils):
-            if not isinstance(d, dict) or 'wells' not in d:
-                raise SkillError('INVALID_ARGUMENT', f'{where}.dilutions[{didx}] requires fold and wells')
+            osi_run.require_mapping_keys(d, f'{where}.dilutions[{didx}]', ALLOWED_LIB_DILUTION_KEYS, required=('fold', 'wells'))
             d['fold'] = float(number(d.get('fold'), f'{where}.dilutions[{didx}].fold'))
     return cfg
 
@@ -202,15 +224,21 @@ def record(rec, cfg, fit, libs, pers, melt, cq):
 
 
 def run(cfg_path, export_dir=None, outdir=None, plots=True):
-    with open(cfg_path) as fh:
-        cfg = _validate_config(yaml.safe_load(fh))
+    cfg = _validate_config(osi_run.load_strict_yaml(cfg_path))
     base = os.path.dirname(os.path.abspath(cfg_path))
     export_dir = export_dir or os.path.join(base, cfg.get('export_dir', '.'))
     outdir = outdir or os.path.join(base, cfg.get('outdir', 'library_quant_out'))
     rec_ = osi_run.Run('library_quant', outdir, cfg)
     os.makedirs(outdir, exist_ok=True)
+    rec_.input(cfg_path)
     cq, cq_path = read_cq(cfg, export_dir)
     rec_.input(cq_path)
+    melt_csv_p = find(export_dir, '*Melt Curve Peak Results.csv')
+    if melt_csv_p:
+        rec_.input(melt_csv_p)
+    amp_csv_p = find(export_dir, '*Quantification Amplification Results*.csv')
+    if amp_csv_p:
+        rec_.input(amp_csv_p)
     st = cfg['standards']
     sw = expand(st['wells']) if 'wells' in st else None
     if 'levels' not in st and len(st['pM']) != len(sw):
@@ -400,7 +428,7 @@ def plot(cfg, fit, pts, libs, amp, lv, outdir):
 
 
 def main():
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter, allow_abbrev=False)
     ap.add_argument('config'); ap.add_argument('--export-dir'); ap.add_argument('--outdir'); ap.add_argument('--no-plots', action='store_true')
     a = ap.parse_args()
     fit, libs, warn = run(a.config, a.export_dir, a.outdir, not a.no_plots)

@@ -11,6 +11,7 @@ import csv
 from datetime import datetime
 import glob
 import hashlib
+import io
 import json
 import math
 import os
@@ -24,18 +25,66 @@ import cell_count
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), '..', '..', '..', '_shared'))
 import labstyle
 import osi_run
+from osi_run import SkillError
+
+ALLOWED_TC_KEYS = frozenset({
+    'input_globs', 'arm_regex', 'arm_labels', 'channel', 'start_time',
+    'start_label', 'title', 'repeat_count_ids', 'caption_notes', 'outdir',
+    'study', 'design',
+})
+
+
+def _load_and_validate_config(config_path):
+    cfg_abs = os.path.abspath(os.fspath(config_path))
+    fh, _ = osi_run.open_regular_nofollow(cfg_abs)
+    with fh:
+        raw = fh.read()
+    try:
+        cfg = osi_run.strict_json_loads(raw)
+    except Exception as exc:
+        raise SkillError('INVALID_ARGUMENT', f'malformed timecourse JSON config: {str(exc).splitlines()[0][:200]}') from None
+    osi_run.require_mapping_keys(
+        cfg,
+        'config',
+        ALLOWED_TC_KEYS,
+        required=('input_globs', 'arm_regex', 'arm_labels', 'channel', 'start_time'),
+    )
+    if not isinstance(cfg['input_globs'], list) or not cfg['input_globs'] or not all(
+        isinstance(g, str) and g.strip() for g in cfg['input_globs']
+    ):
+        raise SkillError('INVALID_ARGUMENT', 'config.input_globs must be a non-empty list of glob strings')
+    if not isinstance(cfg['arm_regex'], str) or not cfg['arm_regex'].strip():
+        raise SkillError('INVALID_ARGUMENT', 'config.arm_regex must be a non-empty regex string')
+    try:
+        rx = re.compile(cfg['arm_regex'])
+    except re.error as exc:
+        raise SkillError('INVALID_ARGUMENT', f'invalid arm_regex: {exc}') from None
+    if 'arm' not in rx.groupindex:
+        raise SkillError('INVALID_ARGUMENT', "config.arm_regex must define named group (?P<arm>...)")
+    if not isinstance(cfg['arm_labels'], dict) or not cfg['arm_labels'] or not all(
+        isinstance(k, str) and k and isinstance(v, str) and v for k, v in cfg['arm_labels'].items()
+    ):
+        raise SkillError('INVALID_ARGUMENT', 'config.arm_labels must be a non-empty string->string mapping')
+    if not isinstance(cfg['channel'], str) or not cfg['channel'].strip():
+        raise SkillError('INVALID_ARGUMENT', 'config.channel must be a non-empty string')
+    if not isinstance(cfg['start_time'], str) or not cfg['start_time'].strip():
+        raise SkillError('INVALID_ARGUMENT', 'config.start_time must be an ISO timestamp string')
+    try:
+        start_dt = datetime.fromisoformat(cfg['start_time'])
+    except ValueError as exc:
+        raise SkillError('INVALID_ARGUMENT', f'invalid start_time ISO timestamp: {exc}') from None
+    return cfg_abs, cfg, rx, start_dt
 
 
 def run(config_path, plots=True):
-    config_path = Path(config_path).resolve()
-    cfg = json.loads(config_path.read_text())
-    base = config_path.parent
+    cfg_abs, cfg, rx, start = _load_and_validate_config(config_path)
+    base = Path(os.path.dirname(cfg_abs))
     out = base / cfg.get('outdir', 'output')
     paths = sorted({p for pattern in cfg['input_globs']
                     for p in glob.glob(str(base / pattern))})
+    if not paths:
+        raise SkillError('NOT_FOUND', 'no Countess directories matched input_globs')
     recs, _, warnings = cell_count.run(paths, outdir=str(out / 'per_read'), plots=False)
-    rx = re.compile(cfg['arm_regex'])
-    start = datetime.fromisoformat(cfg['start_time'])
     rows = []
     ids = set()
     for r in recs:
@@ -46,15 +95,20 @@ def run(config_path, plots=True):
         if not match:
             raise ValueError('Unmapped sample: ' + r['sample'])
         arm = cfg['arm_labels'][match.group('arm')]
-        with open(r['file'], encoding='utf-8-sig', newline='') as fh:
-            raw = next(csv.DictReader(fh))
+        fh_r, _ = osi_run.open_regular_nofollow(r['file'])
+        with fh_r:
+            raw_bytes = fh_r.read()
+        raw = next(csv.DictReader(io.StringIO(raw_bytes.decode('utf-8-sig'), newline='')))
         cube = next((i for i in (1, 2) if r.get(f'cube{i}_name') == cfg['channel']), None)
         if cube is None:
             raise ValueError('Requested channel absent: ' + os.path.basename(r['file']))
         if not math.isfinite(r['total_counted']) or not math.isfinite(r[f'cube{cube}_counted']):
             raise ValueError('Non-finite object counts in ' + os.path.basename(r['file']))
         n, k = int(r['total_counted']), int(r[f'cube{cube}_counted'])
-        cloud = json.loads(Path(r['file']).with_name(Path(r['file']).stem + '_Cloud.json').read_text())
+        cloud_path = str(Path(r['file']).with_name(Path(r['file']).stem + '_Cloud.json'))
+        fh_c, _ = osi_run.open_regular_nofollow(cloud_path)
+        with fh_c:
+            cloud = osi_run.strict_json_loads(fh_c.read())
         cells = next(c['Cells'] for c in cloud['CellTypeResults'] if c['CellType'] == 'Brightfield')
         cells = [c for c in cells if c.get('IsValid', True)]
         flags = [bool(c['IsFluorescent'][cube - 1]) for c in cells]
@@ -81,8 +135,8 @@ def run(config_path, plots=True):
                    focus=raw.get('Focus value'),
                    lowest_positive_brightness=min(positive_brightness) if positive_brightness else None,
                    stain_corrected=r['stain_corrected'], predilution_corrected=r['predilution_corrected'],
-                   source_csv=str(Path(r['file']).resolve()),
-                   source_sha256=hashlib.sha256(Path(r['file']).read_bytes()).hexdigest())
+                   source_csv=os.path.abspath(r['file']),
+                   source_sha256=hashlib.sha256(raw_bytes).hexdigest())
         for i in (1, 2):
             row[f'cube{i}_name'] = r.get(f'cube{i}_name', '')
             row[f'cube{i}_counted'] = r.get(f'cube{i}_counted', '')
@@ -97,10 +151,14 @@ def run(config_path, plots=True):
         csv_rows = [{**r, 'source_csv': os.path.basename(r['source_csv'])} for r in rows]
         osi_run.write_safe_csv(str(out / 'timecourse.csv'), csv_rows, fieldnames=list(rows[0]))
     rec = osi_run.Run('cell_count_timecourse', str(out), cfg)
+    rec.input(cfg_abs)
     rec.control('non_fluorescent_control', False)       # the export cannot show whether one was read
     for r in rows:
         name = f"{r['arm']} {r['count_id']}"
         rec.input(r['source_csv'])
+        cloud_p = str(Path(r['source_csv']).with_name(Path(r['source_csv']).stem + '_Cloud.json'))
+        if os.path.lexists(cloud_p):
+            rec.input(cloud_p)
         rec.check('cells_counted', 'pass' if r['objects'] >= 100 else 'flagged', sample=name, detail='at least 100')
         rec.metric('positive_objects', r['positive_pct'], '%', sample=name, denominator=r['objects'],
                    missing=['counted objects'] if r['objects'] <= 0 else ())
@@ -166,7 +224,7 @@ def plot(rows, cfg, out):
 
 
 if __name__ == '__main__':
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument('config')
     args = parser.parse_args()
     data, warnings = run(args.config)

@@ -25,6 +25,7 @@ Outputs:
 import argparse
 import csv
 import glob
+import io
 import json
 import math
 import os
@@ -63,22 +64,26 @@ def poisson_moi(frac):
 def find_exports(paths):
     """Find all Countess read prefixes (<dir>/<stem>) that have both CSV and Cloud.json."""
     csvs = []
-    for p in paths:
+    for raw_p in paths:
+        p = osi_run.check_no_symlink_ancestors(raw_p)
         if os.path.isfile(p) and p.endswith('.csv'):
             cands = [p]
         else:
             cands = glob.glob(os.path.join(p, '**', '*.csv'), recursive=True)
         for c in cands:
+            if os.path.islink(c):
+                raise SkillError('INVALID_ARGUMENT', f'refusing to access symlink target: {os.path.basename(c)}')
             try:
-                with open(c, newline='', encoding='utf-8-sig') as fh:
-                    if fh.readline().startswith('Count ID'):
+                fh, _ = osi_run.open_regular_nofollow(c)
+                with fh:
+                    if fh.read(256).decode('utf-8-sig').startswith('Count ID'):
                         csvs.append(c)
             except (UnicodeDecodeError, OSError):
                 pass
     out = []
     for c in sorted(set(csvs)):
         prefix = c[:-4]
-        if os.path.exists(prefix + '_Cloud.json'):
+        if os.path.lexists(prefix + '_Cloud.json'):
             out.append(prefix)
     return out
 
@@ -201,9 +206,11 @@ def _infer_intensity_scale(raw_arr, float_2d):
 
 
 def load_tiff_with_scale(path):
-    """Load 2D or RGB/RGBA fluorescence/BF TIFF into (2D float64 array, dynamic_scale)."""
-    with Image.open(path) as im:
-        raw = np.asarray(im)
+    """Load 2D or RGB/RGBA fluorescence/BF TIFF into (2D float64 array, dynamic_scale) via O_NOFOLLOW."""
+    fh, _ = osi_run.open_regular_nofollow(path)
+    with fh:
+        with Image.open(fh) as im:
+            raw = np.asarray(im)
     if raw.ndim == 2:
         arr2d = raw.astype(float)
     elif raw.ndim == 3 and raw.shape[2] in (1, 3, 4):
@@ -316,13 +323,15 @@ def measure_read(prefix, channel='CFP', bleed_channel='GFP', bleed_mode='auto',
     pri_path = f'{prefix}_{channel}.tiff'
     bld_path = f'{prefix}_{bleed_channel}.tiff' if bleed_channel else None
 
-    if not os.path.exists(pri_path):
+    if not os.path.lexists(pri_path):
         raise SkillError('NOT_FOUND', f'Missing channel TIFF: {os.path.basename(pri_path)}')
 
-    with open(csv_path, newline='', encoding='utf-8-sig') as fh:
-        row = next(csv.DictReader(fh))
-    with open(json_path, encoding='utf-8') as fh:
-        cloud = json.load(fh)
+    fh_csv, _ = osi_run.open_regular_nofollow(csv_path)
+    with fh_csv:
+        row = next(csv.DictReader(io.StringIO(fh_csv.read().decode('utf-8-sig'), newline='')))
+    fh_json, _ = osi_run.open_regular_nofollow(json_path)
+    with fh_json:
+        cloud = osi_run.strict_json_loads(fh_json.read())
 
     bf_list = [r for r in cloud.get('CellTypeResults', []) if r.get('CellType') == 'Brightfield']
     bf_fallback = False
@@ -654,17 +663,32 @@ def record(rec, reads, groups, flat):
 
 def run(paths, channel='CFP', bleed_channel='GFP', bleed_mode='auto', bleed_regex=None,
         group_regex=None, k_sigma=3.0, outdir='image_recount_out', make_plot=True):
-    prefixes = find_exports(paths)
-    if not prefixes:
-        raise SkillError('NOT_FOUND', 'No Countess exports (CSV + Cloud.json) found in given paths.')
-
-    if group_regex:
-        rx = re.compile(group_regex)
+    if not isinstance(channel, str) or not channel.strip():
+        raise SkillError('INVALID_ARGUMENT', 'channel must be a non-empty string')
+    if bleed_mode not in ('auto', 'none', 'linear'):
+        raise SkillError('INVALID_ARGUMENT', f"bleed_mode must be 'auto', 'none', or 'linear', got {bleed_mode!r}")
+    k_sigma = float(osi_run.number(k_sigma, 'k_sigma', positive=True))
+    if bleed_regex is not None:
+        try:
+            re.compile(bleed_regex)
+        except re.error as exc:
+            raise SkillError('INVALID_ARGUMENT', f'invalid bleed_regex {bleed_regex!r}: {exc}') from None
+    if group_regex is not None:
+        try:
+            rx = re.compile(group_regex)
+        except re.error as exc:
+            raise SkillError('INVALID_ARGUMENT', f'invalid group_regex {group_regex!r}: {exc}') from None
+        if rx.groups < 1:
+            raise SkillError('INVALID_ARGUMENT', f'group_regex {group_regex!r} must contain at least one capture group')
         def gfn(name):
             m = rx.search(name)
             return m.group(1) if m else name
     else:
         gfn = None
+
+    prefixes = find_exports(paths)
+    if not prefixes:
+        raise SkillError('NOT_FOUND', 'No Countess exports (CSV + Cloud.json) found in given paths.')
 
     reads, diags, warnings = [], [], []
     for pre in prefixes:
@@ -686,6 +710,10 @@ def run(paths, channel='CFP', bleed_channel='GFP', bleed_mode='auto', bleed_rege
     for pre in prefixes:
         for f in (f'{pre}.csv', f'{pre}_Cloud.json', f'{pre}_{channel}.tiff'):
             rec.input(f)
+        if bleed_channel and os.path.lexists(f'{pre}_{bleed_channel}.tiff'):
+            rec.input(f'{pre}_{bleed_channel}.tiff')
+        if os.path.lexists(f'{pre}_BF.tiff'):
+            rec.input(f'{pre}_BF.tiff')
     record(rec, reads, groups, FLAT_BACKGROUND)
 
     public_reads = [{k: v for k, v in r.items() if not k.startswith('_')} for r in reads]
@@ -705,7 +733,7 @@ def run(paths, channel='CFP', bleed_channel='GFP', bleed_mode='auto', bleed_rege
 
 
 def main():
-    ap = argparse.ArgumentParser(description='Raw-image fluorescence recount for Countess 3 / 3 FL exports.')
+    ap = argparse.ArgumentParser(description='Raw-image fluorescence recount for Countess 3 / 3 FL exports.', allow_abbrev=False)
     ap.add_argument('paths', nargs='+', help='Countess export folder(s) or parent directory')
     ap.add_argument('--channel', default='CFP', help='Primary fluorescence channel TIFF suffix (default: CFP)')
     ap.add_argument('--bleed-channel', default='GFP', help='Optional bleed-through channel TIFF suffix (default: GFP)')

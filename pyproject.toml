@@ -23,6 +23,7 @@ dependencies = [
 [project.scripts]
 lab-skills = "lab_skills.__main__:main"
 batch-qc-summary = "lab_skills.__main__:main_batch_qc"
+repro-manifest = "lab_skills.__main__:main_repro_manifest"
 
 [dependency-groups]
 dev = ["pytest>=8", "jsonschema>=4.18"]

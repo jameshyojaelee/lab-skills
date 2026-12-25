@@ -3,14 +3,15 @@
 
 import argparse
 import csv
+import io
 import json
 import math
+import os
 import statistics
 import sys
 from pathlib import Path
 
 import numpy as np
-import yaml
 
 from library_quant import expand, find, norm_well, read_amp, read_cq, read_melt
 
@@ -18,6 +19,32 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[3] / '_shared'))
 import labstyle
 import osi_run
 from osi_run import SkillError
+
+ALLOWED_CQ_QC_TOP_KEYS = frozenset({
+    'export_dir', 'outdir', 'cq_file', 'ct_column',
+    'groups', 'samples', 'ntc', 'study', 'design',
+})
+
+
+def _validate_config(cfg):
+    osi_run.require_mapping_keys(cfg, 'config', ALLOWED_CQ_QC_TOP_KEYS, required=('groups', 'samples', 'ntc'))
+    for sk in ('export_dir', 'outdir', 'cq_file', 'ct_column'):
+        if sk in cfg and cfg[sk] is not None and (not isinstance(cfg[sk], str) or not cfg[sk].strip()):
+            raise SkillError('INVALID_ARGUMENT', f'config.{sk} must be a non-empty string')
+    groups = cfg['groups']
+    if not isinstance(groups, list) or not groups or not all(isinstance(g, str) and g.strip() for g in groups):
+        raise SkillError('INVALID_ARGUMENT', 'config.groups must be a non-empty list of non-empty strings')
+    if len(groups) != len(set(groups)):
+        raise SkillError('INVALID_ARGUMENT', 'config.groups contains duplicate group names')
+    samples = cfg['samples']
+    if not isinstance(samples, dict) or not samples:
+        raise SkillError('INVALID_ARGUMENT', 'config.samples must be a non-empty mapping')
+    group_set = frozenset(groups)
+    for sname, block in samples.items():
+        if not isinstance(sname, str) or not sname.strip():
+            raise SkillError('INVALID_ARGUMENT', 'config.samples keys must be non-empty strings')
+        osi_run.require_mapping_keys(block, f'samples.{sname}', group_set, required=tuple(groups))
+    return cfg
 
 
 def melt_peaks(export_dir):
@@ -27,19 +54,21 @@ def melt_peaks(export_dir):
     plate_view = find(export_dir, '*Melt Curve Plate View Results*.csv')
     if not plate_view:
         return peaks
-    with open(plate_view, newline='', encoding='utf-8-sig') as stream:
-        reader = csv.reader(stream)
-        columns = next(reader)[2:]
-        for row, label, *values in reader:
-            if not label.startswith('Peak '):
+    fh, _ = osi_run.open_regular_nofollow(plate_view)
+    with fh:
+        text = fh.read().decode('utf-8-sig')
+    reader = csv.reader(io.StringIO(text, newline=''))
+    columns = next(reader)[2:]
+    for row, label, *values in reader:
+        if not label.startswith('Peak '):
+            continue
+        for column, value in zip(columns, values):
+            try:
+                tm = float(value)
+            except ValueError:
                 continue
-            for column, value in zip(columns, values):
-                try:
-                    tm = float(value)
-                except ValueError:
-                    continue
-                if math.isfinite(tm):
-                    peaks.setdefault(norm_well(row + column), []).append(tm)
+            if math.isfinite(tm):
+                peaks.setdefault(norm_well(row + column), []).append(tm)
     return peaks
 
 
@@ -99,12 +128,13 @@ def record(rec, samples, ntc, unexpected):
 
 
 def run(config, plots=True):
-    config = Path(config).resolve()
-    cfg = yaml.safe_load(config.read_text())
-    export_dir = config.parent / cfg.get('export_dir', '.')
-    outdir = config.parent / cfg.get('outdir', 'cq_qc_out')
-    cq, cq_path = read_cq(cfg, export_dir)
-    peaks = melt_peaks(export_dir)
+    cfg_abs = os.path.abspath(os.fspath(config))
+    cfg = _validate_config(osi_run.load_strict_yaml(cfg_abs))
+    base_dir = Path(os.path.dirname(cfg_abs))
+    export_dir = base_dir / cfg.get('export_dir', '.')
+    outdir = base_dir / cfg.get('outdir', 'cq_qc_out')
+    cq, cq_path = read_cq(cfg, str(export_dir))
+    peaks = melt_peaks(str(export_dir))
     groups = list(cfg['groups'])
     wells = [w for block in cfg['samples'].values() for group in groups for w in expand(block[group])]
     ntc_wells = expand(cfg['ntc'])
@@ -117,14 +147,19 @@ def run(config, plots=True):
     samples = {name: {group: summarize(cq, peaks, expand(block[group])) for group in groups}
                for name, block in cfg['samples'].items()}
     ntc = summarize(cq, peaks, ntc_wells)
-    amplification = read_amp(export_dir)
+    amplification = read_amp(str(export_dir))
     result = dict(cq_file=Path(cq_path).name, samples=samples, ntc=ntc,
                   unexpected_calls={w: v for w, v in cq.items() if w not in assigned and math.isfinite(v)},
                   wells_with_called_melt_peaks=sum(bool(peaks.get(w)) for w in assigned),
                   amplification_cycles=len(amplification[0]) if amplification is not None else None)
     rec = osi_run.Run('library_cq_qc', outdir, cfg)
     outdir.mkdir(parents=True, exist_ok=True)
+    rec.input(cfg_abs)
     rec.input(cq_path)
+    for pat in ('*Melt Curve Peak Results.csv', '*Melt Curve Plate View Results*.csv'):
+        mp = find(str(export_dir), pat)
+        if mp:
+            rec.input(mp)
     record(rec, samples, ntc, result['unexpected_calls'])
     if plots:
         plot_cq(samples, ntc, groups, outdir)
@@ -133,7 +168,7 @@ def run(config, plots=True):
 
 
 if __name__ == '__main__':
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument('config')
     parser.add_argument('--no-plots', action='store_true')
     args = parser.parse_args()

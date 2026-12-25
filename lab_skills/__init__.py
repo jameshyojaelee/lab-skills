@@ -16,9 +16,9 @@ SCRIPTS = {      # module -> skill folder (None = shared CLI script in _shared/)
     'gel_quant': 'gel-quant', 'qpcr_quant': 'qpcr-quant', 'tapestation_qc': 'tapestation-qc',
     'library_quant': 'library-quant', 'cq_qc': 'library-quant',
     'cell_count': 'cell-count', 'cell_count_timecourse': 'cell-count', 'image_recount': 'cell-count',
-    'batch_qc_summary': None,
+    'batch_qc_summary': None, 'repro_manifest': None,
 }
-SHARED = ('labstyle', 'osi_run', 'batch_qc_summary')
+SHARED = ('labstyle', 'osi_run', 'batch_qc_summary', 'repro_manifest')
 
 
 def script_path(name):

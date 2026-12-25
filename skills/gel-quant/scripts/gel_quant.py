@@ -33,11 +33,147 @@ from osi_run import SkillError, number
 
 SCN_NUM_RE = rb'([+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?)'
 
+ALLOWED_GEL_TOP_KEYS = frozenset({
+    'image', 'outdir', 'um_per_px', 'px_per_um', 'saturation', 'bit_depth', 'channel',
+    'controls', 'profile', 'anchor', 'fit', 'calibration', 'bands', 'lanes',
+    'metrics', 'amounts', 'plots', 'study', 'design',
+})
+ALLOWED_GEL_CONTROLS_KEYS = frozenset({'present', 'missing'})
+ALLOWED_GEL_PROFILE_KEYS = frozenset({'rows', 'halfwidth', 'background_window', 'min_lane_spacing'})
+ALLOWED_GEL_ANCHOR_KEYS = frozenset({'mode', 'lo', 'hi', 'ref'})
+ALLOWED_GEL_FIT_KEYS = frozenset({'range', 'centre_tolerance', 'sigma_init', 'sigma_min', 'sigma_max'})
+ALLOWED_GEL_BAND_KEYS = frozenset({'id', 'y', 'length', 'strand', 'label'})
+ALLOWED_GEL_LANE_KEYS = frozenset({
+    'name', 'x', 'role', 'tags', 'bead_ul', 'label', 'anchor', 'standard_band', 'standard_pmol',
+})
+ALLOWED_GEL_LANE_ROLES = frozenset({'sample', 'standard', 'marker', 'blank', 'skip'})
+ALLOWED_GEL_METRIC_KEYS = frozenset({'name', 'numerator', 'denominator', 'lanes_with_tag'})
+ALLOWED_GEL_AMOUNTS_KEYS = frozenset({'bands', 'lanes_with_tag', 'reference'})
+ALLOWED_GEL_REF_KEYS = frozenset({'lane', 'band'})
+ALLOWED_GEL_PLOTS_KEYS = frozenset({'gel', 'metrics', 'amounts'})
+ALLOWED_PLOT_GEL_KEYS = frozenset({'crop', 'size', 'vmax', 'gamma', 'groups', 'annotate', 'caption'})
+ALLOWED_PLOT_METRICS_KEYS = frozenset({
+    'lanes', 'metrics', 'group_sizes', 'kind', 'size', 'target',
+    'group_labels', 'tick_labels', 'ylabel', 'caption',
+})
+ALLOWED_PLOT_AMOUNTS_KEYS = frozenset({
+    'lanes', 'group_sizes', 'kind', 'size', 'stack',
+    'group_labels', 'tick_labels', 'ylabel', 'caption',
+})
+
+
+def _validate_anchor_block(an, where):
+    osi_run.require_mapping_keys(an, where, ALLOWED_GEL_ANCHOR_KEYS, required=('lo', 'hi', 'ref'))
+    mode = an.get('mode', 'max')
+    if mode not in ('max', 'centroid'):
+        raise SkillError('INVALID_ARGUMENT', f"{where}.mode must be 'max' or 'centroid', got {mode!r}")
+
+
+def _validate_gel_config(cfg, image_override=None):
+    osi_run.require_mapping_keys(cfg, 'config', ALLOWED_GEL_TOP_KEYS, required=('bands', 'lanes'))
+    if not image_override:
+        img_val = cfg.get('image')
+        if not isinstance(img_val, str) or not img_val.strip():
+            raise SkillError('INVALID_ARGUMENT', 'config.image is required (non-empty string) unless --image is provided')
+    elif 'image' in cfg and cfg['image'] is not None and (not isinstance(cfg['image'], str) or not cfg['image'].strip()):
+        raise SkillError('INVALID_ARGUMENT', 'config.image must be a non-empty string')
+
+    if cfg.get('controls') is not None:
+        osi_run.require_mapping_keys(cfg['controls'], 'controls', ALLOWED_GEL_CONTROLS_KEYS)
+        for ck in ('present', 'missing'):
+            if cfg['controls'].get(ck) is not None:
+                val = cfg['controls'][ck]
+                if not isinstance(val, list) or not all(isinstance(x, str) and x.strip() for x in val):
+                    raise SkillError('INVALID_ARGUMENT', f'controls.{ck} must be a list of non-empty strings')
+
+    if cfg.get('profile') is not None:
+        osi_run.require_mapping_keys(cfg['profile'], 'profile', ALLOWED_GEL_PROFILE_KEYS)
+    if cfg.get('anchor') is not None:
+        _validate_anchor_block(cfg['anchor'], 'anchor')
+    if cfg.get('fit') is not None:
+        osi_run.require_mapping_keys(cfg['fit'], 'fit', ALLOWED_GEL_FIT_KEYS)
+        if cfg['fit'].get('range') is not None:
+            fr = cfg['fit']['range']
+            if not isinstance(fr, (list, tuple)) or len(fr) != 2:
+                raise SkillError('INVALID_ARGUMENT', 'fit.range must be [y0, y1]')
+
+    if cfg.get('calibration') is not None:
+        cal = cfg['calibration']
+        if not isinstance(cal, list) or len(cal) < 2 or not all(isinstance(pt, (list, tuple)) and len(pt) == 2 for pt in cal):
+            raise SkillError('INVALID_ARGUMENT', 'calibration must be a list of at least two [length, y] pairs')
+
+    bands = cfg['bands']
+    if not isinstance(bands, list) or not bands:
+        raise SkillError('INVALID_ARGUMENT', 'bands must be a non-empty list')
+    for idx, b in enumerate(bands):
+        osi_run.require_mapping_keys(b, f'bands[{idx}]', ALLOWED_GEL_BAND_KEYS, required=('id',))
+        if not isinstance(b['id'], str) or not b['id'].strip():
+            raise SkillError('INVALID_ARGUMENT', f'bands[{idx}].id must be a non-empty string')
+
+    lanes = cfg['lanes']
+    if not isinstance(lanes, list) or not lanes:
+        raise SkillError('INVALID_ARGUMENT', 'lanes must be a non-empty list')
+    for idx, L in enumerate(lanes):
+        osi_run.require_mapping_keys(L, f'lanes[{idx}]', ALLOWED_GEL_LANE_KEYS, required=('name',))
+        if not isinstance(L['name'], str) or not L['name'].strip():
+            raise SkillError('INVALID_ARGUMENT', f'lanes[{idx}].name must be a non-empty string')
+        role = L.get('role', 'sample')
+        if role not in ALLOWED_GEL_LANE_ROLES:
+            raise SkillError('INVALID_ARGUMENT', f"lanes.{L['name']}.role invalid: {role!r}")
+        if role == 'standard' and ('standard_band' not in L or 'standard_pmol' not in L):
+            raise SkillError('INVALID_ARGUMENT', f"standard lane {L['name']!r} requires standard_band and standard_pmol")
+        if L.get('anchor') is not None:
+            _validate_anchor_block(L['anchor'], f"lanes.{L['name']}.anchor")
+
+    if cfg.get('metrics') is not None:
+        mets = cfg['metrics']
+        if not isinstance(mets, list):
+            raise SkillError('INVALID_ARGUMENT', 'metrics must be a list')
+        for idx, mt in enumerate(mets):
+            osi_run.require_mapping_keys(mt, f'metrics[{idx}]', ALLOWED_GEL_METRIC_KEYS, required=('name', 'numerator', 'denominator'))
+            if not isinstance(mt['name'], str) or not mt['name'].strip():
+                raise SkillError('INVALID_ARGUMENT', f'metrics[{idx}].name must be a non-empty string')
+            for nk in ('numerator', 'denominator'):
+                if not isinstance(mt[nk], list) or not mt[nk]:
+                    raise SkillError('INVALID_ARGUMENT', f'metrics[{idx}].{nk} must be a non-empty list')
+
+    if cfg.get('amounts') is not None:
+        am = cfg['amounts']
+        osi_run.require_mapping_keys(am, 'amounts', ALLOWED_GEL_AMOUNTS_KEYS, required=('bands',))
+        if not isinstance(am['bands'], list) or not am['bands']:
+            raise SkillError('INVALID_ARGUMENT', 'amounts.bands must be a non-empty list')
+        if am.get('reference') is not None:
+            osi_run.require_mapping_keys(am['reference'], 'amounts.reference', ALLOWED_GEL_REF_KEYS, required=('lane', 'band'))
+
+    if cfg.get('plots') is not None:
+        pl = cfg['plots']
+        osi_run.require_mapping_keys(pl, 'plots', ALLOWED_GEL_PLOTS_KEYS)
+        if pl.get('gel') is not None:
+            osi_run.require_mapping_keys(pl['gel'], 'plots.gel', ALLOWED_PLOT_GEL_KEYS, required=('crop',))
+            for idx, grp in enumerate(pl['gel'].get('groups') or []):
+                osi_run.require_mapping_keys(grp, f'plots.gel.groups[{idx}]', frozenset({'label', 'lanes'}), required=('label', 'lanes'))
+            for idx, ann in enumerate(pl['gel'].get('annotate') or []):
+                osi_run.require_mapping_keys(ann, f'plots.gel.annotate[{idx}]', frozenset({'y', 'text'}), required=('y', 'text'))
+        if pl.get('metrics') is not None:
+            osi_run.require_mapping_keys(pl['metrics'], 'plots.metrics', ALLOWED_PLOT_METRICS_KEYS, required=('lanes', 'metrics'))
+            for idx, pm in enumerate(pl['metrics'].get('metrics') or []):
+                osi_run.require_mapping_keys(pm, f'plots.metrics.metrics[{idx}]', frozenset({'name', 'label', 'color'}), required=('name', 'label'))
+            for idx, gl in enumerate(pl['metrics'].get('group_labels') or []):
+                osi_run.require_mapping_keys(gl, f'plots.metrics.group_labels[{idx}]', frozenset({'text', 'lanes'}), required=('text', 'lanes'))
+        if pl.get('amounts') is not None:
+            osi_run.require_mapping_keys(pl['amounts'], 'plots.amounts', ALLOWED_PLOT_AMOUNTS_KEYS, required=('lanes', 'stack'))
+            for idx, st in enumerate(pl['amounts'].get('stack') or []):
+                osi_run.require_mapping_keys(st, f'plots.amounts.stack[{idx}]', frozenset({'band', 'label', 'color'}), required=('band', 'label'))
+            for idx, gl in enumerate(pl['amounts'].get('group_labels') or []):
+                osi_run.require_mapping_keys(gl, f'plots.amounts.group_labels[{idx}]', frozenset({'text', 'lanes'}), required=('text', 'lanes'))
+    return cfg
+
 
 # ---------------------------------------------------------------- image IO
 def read_scn(path):
     """Bio-Rad Image Lab .scn: MIME-like container, ImageData block is little-endian uint16."""
-    with open(path, 'rb') as fh:
+    fh, _ = osi_run.open_regular_nofollow(path)
+    with fh:
         raw = fh.read()
     i = raw.find(b'Content-Description: ImageData')
     if i < 0:
@@ -65,16 +201,18 @@ def load_image(path, cfg=None):
     cfg = cfg or {}
     if path.lower().endswith('.scn'):
         return read_scn(path)
-    with Image.open(path) as im:
-        tiff_max_sample = None
-        tag_v2 = getattr(im, 'tag_v2', None)
-        if tag_v2 is not None and 281 in tag_v2:
-            val_281 = tag_v2[281]
-            if isinstance(val_281, (tuple, list)):
-                val_281 = val_281[0] if val_281 else None
-            if isinstance(val_281, (int, float)) and val_281 > 0:
-                tiff_max_sample = float(val_281)
-        a = np.array(im)
+    fh, _ = osi_run.open_regular_nofollow(path)
+    with fh:
+        with Image.open(fh) as im:
+            tiff_max_sample = None
+            tag_v2 = getattr(im, 'tag_v2', None)
+            if tag_v2 is not None and 281 in tag_v2:
+                val_281 = tag_v2[281]
+                if isinstance(val_281, (tuple, list)):
+                    val_281 = val_281[0] if val_281 else None
+                if isinstance(val_281, (int, float)) and val_281 > 0:
+                    tiff_max_sample = float(val_281)
+            a = np.array(im)
 
     orig_dtype = a.dtype
     if a.ndim == 3:
@@ -137,7 +275,8 @@ def image_scale(path, um_per_px=None, px_per_um=None):
     a Bio-Rad .scn states its size in mm. TIFF print-DPI tags are ignored."""
     found = None
     if path.lower().endswith('.scn'):
-        with open(path, 'rb') as fh:
+        fh, _ = osi_run.open_regular_nofollow(path)
+        with fh:
             raw = fh.read()
         px = re.search(rb'<size_pix\s+width="(\d+)"\s+height="(\d+)"', raw)
         mm = re.search(rb'<size_mm\s+width="' + SCN_NUM_RE + rb'"\s+height="' + SCN_NUM_RE + rb'"\s+known="true"', raw)
@@ -557,14 +696,14 @@ def record(run, g, st, bf):
 
 
 def run(cfg_path, image=None, outdir=None, compare=None, plots=True):
-    with open(cfg_path) as fh:
-        cfg = yaml.safe_load(fh)
+    cfg = _validate_gel_config(osi_run.load_strict_yaml(cfg_path), image_override=image)
     base = os.path.dirname(os.path.abspath(cfg_path))
     img = image or os.path.join(base, cfg['image'])
     outdir = outdir or os.path.join(base, cfg.get('outdir', 'gel_quant_out'))
     rec = osi_run.Run('gel_quant', outdir, cfg)
     rec.calibration = image_scale(img, cfg.get('um_per_px'), cfg.get('px_per_um'))
     os.makedirs(outdir, exist_ok=True)
+    rec.input(cfg_path)
     rec.input(img)
     g = Gel(cfg, img)
     g.fit(); g.metrics(); g.amounts(); st = g.standards()
@@ -583,8 +722,7 @@ def run(cfg_path, image=None, outdir=None, compare=None, plots=True):
                    fit_rms={n: r['_rms'] for n, r in g.fits.items()},
                    lane_shift={n: r['_shift'] for n, r in g.fits.items()}, standards=st)
     if compare:
-        with open(cfg_path) as fh2:
-            g2 = Gel(yaml.safe_load(fh2), compare)
+        g2 = Gel(_validate_gel_config(osi_run.load_strict_yaml(cfg_path), image_override=compare), compare)
         g2.fit(); g2.metrics()
         v2 = {(r['lane'], r['metric']): r for r in g2.metric_rows}
         cmp_rows = [dict(lane=r['lane'], metric=r['metric'], value=r['value'], value_compare=v2[(r['lane'], r['metric'])]['value'],
@@ -611,7 +749,7 @@ def run(cfg_path, image=None, outdir=None, compare=None, plots=True):
 
 
 def main():
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter, allow_abbrev=False)
     ap.add_argument('config'); ap.add_argument('--image'); ap.add_argument('--outdir'); ap.add_argument('--compare')
     ap.add_argument('--no-plots', action='store_true')
     a = ap.parse_args()

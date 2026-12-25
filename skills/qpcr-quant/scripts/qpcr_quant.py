@@ -25,6 +25,20 @@ from osi_run import SkillError, number
 AVOGADRO = 6.02214076e23
 ROWS = 'ABCDEFGHIJKLMNOP'
 
+ALLOWED_QPCR_TOP_KEYS = frozenset({
+    'export', 'outdir', 'ct_column', 'standards', 'melt',
+    'single_bead', 'controls', 'bulk', 'study', 'design',
+})
+ALLOWED_QPCR_STD_KEYS = frozenset({'top_copies', 'stock_molar', 'stock_dilution', 'template_ul', 'fold', 'levels'})
+ALLOWED_QPCR_STD_LEVEL_KEYS = frozenset({'wells', 'copies'})
+ALLOWED_QPCR_MELT_KEYS = frozenset({'product_tm', 'tolerance'})
+ALLOWED_QPCR_SB_KEYS = frozenset({'name', 'wells', 'threshold', 'min_gap', 'lambda_planned', 'unit_from_first'})
+ALLOWED_QPCR_CTRL_KEYS = frozenset({'name', 'wells'})
+ALLOWED_QPCR_BULK_KEYS = frozenset({'template_ul', 'eluate_ul', 'samples'})
+ALLOWED_QPCR_BULK_SAMPLE_KEYS = frozenset({'name', 'label', 'beads', 'bead_count', 'dilutions'})
+ALLOWED_QPCR_BEAD_COUNT_KEYS = frozenset({'per_ul', 'dilution', 'volume_ul'})
+ALLOWED_QPCR_DILUTION_KEYS = frozenset({'fold', 'wells'})
+
 
 # ------------------------------------------------------------------ input
 def read_sheet(path, name):
@@ -73,6 +87,8 @@ def require(df, sheet, *columns):
 def load_wells(export, ct_col='CT'):
     """Returns (wells, melt_import). A run without a melt sheet is 'missing_evidence'; a melt sheet that is there
     but cannot be read is 'import_error'. Neither is a pass. Preserves ALL melt peaks per well."""
+    fh_xl, _ = osi_run.open_regular_nofollow(export)
+    fh_xl.close()
     try:
         sheets = pd.ExcelFile(export).sheet_names
         if 'Results' not in sheets:
@@ -134,33 +150,83 @@ def melt_status(wells, melt, mc):
     return np.array(statuses, dtype=object), np.array(has_product, dtype=bool)
 
 
-def read_config(path):
-    """Load the layout and turn every numeric field into a number, or stop and name the field."""
-    with open(path) as fh:
-        cfg = yaml.safe_load(fh)
-    if not isinstance(cfg, dict) or 'standards' not in cfg:
-        raise SkillError('INVALID_ARGUMENT', 'config must be a YAML mapping containing standards')
+def read_config(path, export_override=None):
+    """Load the layout strictly (closed YAML keys, no duplicate/non-string keys) and cast every numeric field."""
+    cfg = osi_run.load_strict_yaml(path)
+    osi_run.require_mapping_keys(cfg, 'config', ALLOWED_QPCR_TOP_KEYS, required=('standards',))
+    if not export_override:
+        exp_val = cfg.get('export')
+        if not isinstance(exp_val, str) or not exp_val.strip():
+            raise SkillError('INVALID_ARGUMENT', 'config.export is required (non-empty string) unless --export is provided')
+    elif 'export' in cfg and cfg['export'] is not None and (not isinstance(cfg['export'], str) or not cfg['export'].strip()):
+        raise SkillError('INVALID_ARGUMENT', 'config.export must be a non-empty string')
+    if 'ct_column' in cfg and cfg['ct_column'] is not None and (not isinstance(cfg['ct_column'], str) or not cfg['ct_column'].strip()):
+        raise SkillError('INVALID_ARGUMENT', 'config.ct_column must be a non-empty string')
 
     def cast(d, where, *keys, positive=True):
         for k in keys:
             if d.get(k) is not None:
                 d[k] = number(d[k], f'{where}.{k}', positive)
+
     st = cfg['standards']
+    osi_run.require_mapping_keys(st, 'standards', ALLOWED_QPCR_STD_KEYS, required=('levels',))
+    if not isinstance(st['levels'], list) or not st['levels']:
+        raise SkillError('INVALID_ARGUMENT', 'standards.levels must be a non-empty list')
     cast(st, 'standards', 'top_copies', 'stock_molar', 'stock_dilution', 'template_ul', 'fold')
-    for lv in st['levels']:
-        if isinstance(lv, dict):
-            cast(lv, 'standards.levels', 'copies')
-    cast(cfg.get('melt') or {}, 'melt', 'product_tm', 'tolerance')
-    for g in cfg.get('single_bead') or []:
-        cast(g, f"single_bead.{g['name']}", 'lambda_planned', 'min_gap', *(['threshold'] if g.get('threshold') != 'auto' else []))
-    if cfg.get('bulk'):
-        cast(cfg['bulk'], 'bulk', 'template_ul', 'eluate_ul')
-        for smp in cfg['bulk']['samples']:
+    serial_mode = ('top_copies' in st and st['top_copies'] is not None) or ('stock_molar' in st and st['stock_molar'] is not None)
+    if 'stock_molar' in st and st.get('top_copies') is None and st.get('template_ul') is None:
+        raise SkillError('INVALID_ARGUMENT', 'standards: stock_molar requires template_ul')
+    for idx, lv in enumerate(st['levels']):
+        if serial_mode:
+            if isinstance(lv, dict):
+                raise SkillError('INVALID_ARGUMENT', f'standards.levels[{idx}]: expected well list/spec for serial dilution standards')
+        else:
+            osi_run.require_mapping_keys(lv, f'standards.levels[{idx}]', ALLOWED_QPCR_STD_LEVEL_KEYS, required=('wells', 'copies'))
+            cast(lv, f'standards.levels[{idx}]', 'copies')
+
+    if cfg.get('melt') is not None:
+        osi_run.require_mapping_keys(cfg['melt'], 'melt', ALLOWED_QPCR_MELT_KEYS)
+        cast(cfg['melt'], 'melt', 'product_tm', 'tolerance')
+
+    if cfg.get('single_bead') is not None:
+        if not isinstance(cfg['single_bead'], list):
+            raise SkillError('INVALID_ARGUMENT', 'single_bead must be a list')
+        for idx, g in enumerate(cfg['single_bead']):
+            osi_run.require_mapping_keys(g, f'single_bead[{idx}]', ALLOWED_QPCR_SB_KEYS, required=('name', 'wells'))
+            if not isinstance(g['name'], str) or not g['name'].strip():
+                raise SkillError('INVALID_ARGUMENT', f'single_bead[{idx}].name must be a non-empty string')
+            cast(g, f"single_bead.{g['name']}", 'lambda_planned', 'min_gap', *(['threshold'] if g.get('threshold') != 'auto' else []))
+
+    if cfg.get('controls') is not None:
+        if not isinstance(cfg['controls'], list):
+            raise SkillError('INVALID_ARGUMENT', 'controls must be a list')
+        for idx, cg in enumerate(cfg['controls']):
+            osi_run.require_mapping_keys(cg, f'controls[{idx}]', ALLOWED_QPCR_CTRL_KEYS, required=('name', 'wells'))
+            if not isinstance(cg['name'], str) or not cg['name'].strip():
+                raise SkillError('INVALID_ARGUMENT', f'controls[{idx}].name must be a non-empty string')
+
+    if cfg.get('bulk') is not None:
+        bk = cfg['bulk']
+        osi_run.require_mapping_keys(bk, 'bulk', ALLOWED_QPCR_BULK_KEYS, required=('template_ul', 'eluate_ul', 'samples'))
+        cast(bk, 'bulk', 'template_ul', 'eluate_ul')
+        if not isinstance(bk['samples'], list) or not bk['samples']:
+            raise SkillError('INVALID_ARGUMENT', 'bulk.samples must be a non-empty list')
+        for idx, smp in enumerate(bk['samples']):
+            osi_run.require_mapping_keys(smp, f'bulk.samples[{idx}]', ALLOWED_QPCR_BULK_SAMPLE_KEYS, required=('name', 'dilutions'))
+            if not isinstance(smp['name'], str) or not smp['name'].strip():
+                raise SkillError('INVALID_ARGUMENT', f'bulk.samples[{idx}].name must be a non-empty string')
             where = f"bulk.{smp['name']}"
+            if smp.get('beads') is None and smp.get('bead_count') is None:
+                raise SkillError('INVALID_ARGUMENT', f'{where}: requires beads or bead_count')
             cast(smp, where, 'beads')
-            cast(smp.get('bead_count') or {}, where + '.bead_count', 'per_ul', 'dilution', 'volume_ul')
-            for dil in smp['dilutions']:
-                cast(dil, where + '.dilutions', 'fold')
+            if smp.get('bead_count') is not None:
+                osi_run.require_mapping_keys(smp['bead_count'], where + '.bead_count', ALLOWED_QPCR_BEAD_COUNT_KEYS, required=('per_ul', 'volume_ul'))
+                cast(smp['bead_count'], where + '.bead_count', 'per_ul', 'dilution', 'volume_ul')
+            if not isinstance(smp['dilutions'], list) or not smp['dilutions']:
+                raise SkillError('INVALID_ARGUMENT', f'{where}.dilutions must be a non-empty list')
+            for didx, dil in enumerate(smp['dilutions']):
+                osi_run.require_mapping_keys(dil, f'{where}.dilutions[{didx}]', ALLOWED_QPCR_DILUTION_KEYS, required=('fold', 'wells'))
+                cast(dil, f'{where}.dilutions[{didx}]', 'fold')
     return cfg
 
 
@@ -486,14 +552,17 @@ def _public_df(df):
 
 # ------------------------------------------------------------------ main
 def run(cfg_path, export=None, outdir=None, make_plots=True):
-    cfg = read_config(cfg_path)
+    cfg = read_config(cfg_path, export_override=export)
     base = os.path.dirname(os.path.abspath(cfg_path))
     export = export or os.path.join(base, cfg['export'])
-    outdir = outdir or os.path.join(base, cfg.get('outdir', 'qpcr_quant_out'))
-    rec = osi_run.Run('qpcr_quant', outdir, cfg)
+    rec = osi_run.Run('qpcr_quant', outdir or os.path.join(base, cfg.get('outdir', 'qpcr_quant_out')), cfg)
+    outdir = rec.outdir
+    export_sha = osi_run.sha256(export)
+    cfg_sha = osi_run.sha256(cfg_path)
     wells, melt = load_wells(export, cfg.get('ct_column', 'CT'))
     os.makedirs(outdir, exist_ok=True)
-    rec.input(export)
+    rec.inputs.append(dict(file=os.path.basename(cfg_path), sha256=cfg_sha))
+    rec.inputs.append(dict(file=os.path.basename(export), sha256=export_sha))
     s, fit = fit_standards(wells, cfg['standards'])
     q = lambda ct: 10 ** ((np.asarray(ct, float) - fit['intercept']) / fit['slope'])
     wells['copies'] = q(wells.Ct)
@@ -545,7 +614,7 @@ def run(cfg_path, export=None, outdir=None, make_plots=True):
 
 
 def main():
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter, allow_abbrev=False)
     ap.add_argument('config'); ap.add_argument('--export'); ap.add_argument('--outdir'); ap.add_argument('--no-plots', action='store_true')
     a = ap.parse_args()
     s = run(a.config, a.export, a.outdir, not a.no_plots)

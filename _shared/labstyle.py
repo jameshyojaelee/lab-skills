@@ -18,6 +18,7 @@ import itertools
 import math
 import os
 import secrets
+import stat
 import textwrap
 
 import matplotlib
@@ -472,16 +473,22 @@ def _atomic_write_file(path, payload, mode=0o600):
     parent = os.path.dirname(target)
     if os.path.islink(target) or (parent and os.path.islink(parent)):
         raise ValueError(f'refusing to write figure output through symlink: {os.path.basename(target)}')
+    if os.path.lexists(target) and not stat.S_ISREG(os.lstat(target).st_mode):
+        raise ValueError(f'refusing to overwrite non-regular figure output: {os.path.basename(target)}')
     os.makedirs(parent, exist_ok=True)
     tmp_path = os.path.join(parent, f'.{os.path.basename(target)}.tmp.{os.getpid()}.{secrets.token_hex(6)}')
-    fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
+    fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_NOFOLLOW', 0), mode)
     try:
+        try:
+            os.fchmod(fd, mode)
+        except OSError:
+            pass
         with os.fdopen(fd, 'wb') as fh:
             fh.write(payload)
             fh.flush()
             os.fsync(fh.fileno())
-        if os.path.islink(target):
-            raise ValueError(f'refusing to overwrite symlink figure output: {os.path.basename(target)}')
+        if os.path.lexists(target) and (os.path.islink(target) or not stat.S_ISREG(os.lstat(target).st_mode)):
+            raise ValueError(f'refusing to overwrite non-regular figure output: {os.path.basename(target)}')
         os.replace(tmp_path, target)
     except BaseException:
         try:

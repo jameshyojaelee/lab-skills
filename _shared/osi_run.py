@@ -17,6 +17,8 @@ Metric status: 'measured', 'bound' (value is a limit, see boundOp) or 'refused' 
 says what is needed). A non-finite value is always refused.
 """
 import csv
+import errno
+import fcntl
 import hashlib
 import io
 import json
@@ -25,10 +27,12 @@ import mimetypes
 import os
 import re
 import secrets
+import stat
 import time
 import uuid
 
 import numpy as np
+import yaml
 
 import labstyle
 
@@ -50,6 +54,7 @@ PLAIN_FINITE_NUM_RE = re.compile(r'^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$')
 FORMULA_TRIGGERS = ('=', '+', '-', '@', '\t', '\r')
 ROLES = ('test', 'control_baseline', 'control_treatment', 'fmo', 'unstained', 'qc_anchor', 'excluded')
 
+ALLOWED_STUDY_KEYS = frozenset({'state', 'plan_sha256'})
 ALLOWED_DESIGN_KEYS = frozenset({'schemaVersion', 'experimentalUnit', 'unitVsCondition', 'source', 'samples'})
 ALLOWED_DESIGN_SAMPLE_KEYS = frozenset({
     'sampleId', 'unitId', 'condition', 'role', 'batch', 'cage', 'timepoint', 'technicalRepOf', 'exclusionReason',
@@ -143,36 +148,110 @@ def sanitize_df_for_csv(df):
     return out
 
 
-def reject_symlink_path(path):
-    """Reject symlinked target files or symlinked immediate parent directories."""
+_MACOS_ROOT_SYMLINKS = frozenset({
+    ('/var', 'private/var'),
+    ('/tmp', 'private/tmp'),
+    ('/etc', 'private/etc'),
+})
+
+
+def check_no_symlink_ancestors(path):
+    """Reject symlinked target files or any symlinked directory component (except macOS /var, /tmp, /etc aliases)."""
     p = os.path.abspath(os.fspath(path))
-    parent = os.path.dirname(p)
-    if os.path.islink(p):
-        raise SkillError('INVALID_ARGUMENT', f'refusing to access symlink target: {os.path.basename(p)}')
-    if parent and os.path.islink(parent):
-        raise SkillError('INVALID_ARGUMENT', f'refusing to access symlink directory: {os.path.basename(parent)}')
+    parts = [seg for seg in p.split(os.sep) if seg]
+    cur = os.sep
+    for idx, seg in enumerate(parts):
+        cur = os.path.join(cur, seg)
+        if os.path.islink(cur):
+            if idx == 0:
+                try:
+                    if (cur, os.readlink(cur)) in _MACOS_ROOT_SYMLINKS:
+                        continue
+                except OSError:
+                    pass
+            is_target = (idx == len(parts) - 1)
+            kind = 'target' if is_target else 'directory'
+            raise SkillError('INVALID_ARGUMENT', f'refusing to access symlink {kind}: {os.path.basename(cur)}')
     return p
 
 
+def reject_symlink_path(path):
+    """Reject symlinked target files or symlinked ancestor directories."""
+    return check_no_symlink_ancestors(path)
+
+
+def open_regular_nofollow(path):
+    """Atomically open a regular file with O_NOFOLLOW | O_NONBLOCK, refusing symlinks, FIFOs, sockets, and devices."""
+    target = check_no_symlink_ancestors(path)
+    flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0)
+    try:
+        fd = os.open(target, flags)
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, getattr(errno, 'EMLINK', -1)):
+            raise SkillError('INVALID_ARGUMENT', f'refusing to access symlink target: {os.path.basename(target)}') from None
+        if exc.errno == errno.EISDIR:
+            raise SkillError('INVALID_ARGUMENT', f'expected a regular file, got directory: {os.path.basename(target)}') from None
+        if exc.errno == errno.ENOENT:
+            if os.path.islink(target):
+                raise SkillError('INVALID_ARGUMENT', f'refusing to access dangling symlink: {os.path.basename(target)}') from None
+            raise SkillError('NOT_FOUND', f'file not found: {os.path.basename(target)}') from None
+        raise SkillError('INVALID_ARGUMENT', f'cannot open {os.path.basename(target)}: {exc.strerror or exc}') from None
+
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            kind = (
+                'FIFO/pipe' if stat.S_ISFIFO(st.st_mode)
+                else 'symlink' if stat.S_ISLNK(st.st_mode)
+                else 'directory' if stat.S_ISDIR(st.st_mode)
+                else 'socket' if stat.S_ISSOCK(st.st_mode)
+                else 'device/special file'
+            )
+            raise SkillError('INVALID_ARGUMENT', f'refusing non-regular {kind}: {os.path.basename(target)}')
+        try:
+            cur_fl = fcntl.fcntl(fd, fcntl.F_GETFL)
+            if cur_fl & os.O_NONBLOCK:
+                fcntl.fcntl(fd, fcntl.F_SETFL, cur_fl & ~os.O_NONBLOCK)
+        except OSError:
+            pass
+        return os.fdopen(fd, 'rb'), int(st.st_size)
+    except BaseException:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        raise
+
+
 def atomic_write_bytes(path, payload, mode=0o600):
-    """Write bytes atomically via a 0o600 O_EXCL sibling temp file without following symlinks."""
-    target = reject_symlink_path(path)
+    """Write bytes atomically via a 0o600 O_EXCL sibling temp file without following symlinks or overwriting FIFOs."""
+    target = check_no_symlink_ancestors(path)
     parent = os.path.dirname(target)
     if parent:
         os.makedirs(parent, exist_ok=True)
-        if os.path.islink(parent):
-            raise SkillError('INVALID_ARGUMENT', f'refusing to write inside symlink directory: {os.path.basename(parent)}')
-    if os.path.islink(target):
-        raise SkillError('INVALID_ARGUMENT', f'refusing to overwrite symlink target: {os.path.basename(target)}')
+        check_no_symlink_ancestors(parent)
+    if os.path.lexists(target):
+        st = os.lstat(target)
+        if stat.S_ISLNK(st.st_mode):
+            raise SkillError('INVALID_ARGUMENT', f'refusing to overwrite symlink target: {os.path.basename(target)}')
+        if not stat.S_ISREG(st.st_mode):
+            raise SkillError('INVALID_ARGUMENT', f'refusing to overwrite non-regular file: {os.path.basename(target)}')
     tmp_path = os.path.join(parent, f'.{os.path.basename(target)}.tmp.{os.getpid()}.{secrets.token_hex(6)}')
-    fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
+    open_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_NOFOLLOW', 0)
+    fd = os.open(tmp_path, open_flags, mode)
     try:
+        try:
+            os.fchmod(fd, mode)
+        except OSError:
+            pass
         with os.fdopen(fd, 'wb') as fh:
             fh.write(payload)
             fh.flush()
             os.fsync(fh.fileno())
-        if os.path.islink(target):
-            raise SkillError('INVALID_ARGUMENT', f'refusing to overwrite symlink target: {os.path.basename(target)}')
+        if os.path.lexists(target):
+            st2 = os.lstat(target)
+            if stat.S_ISLNK(st2.st_mode) or not stat.S_ISREG(st2.st_mode):
+                raise SkillError('INVALID_ARGUMENT', f'refusing to overwrite non-regular target: {os.path.basename(target)}')
         os.replace(tmp_path, target)
     except BaseException:
         try:
@@ -215,21 +294,132 @@ def dump(obj, path):
     atomic_write_text(path, text)
 
 
+_EXTRA_MEDIA_TYPES = {
+    '.yaml': 'application/yaml',
+    '.yml': 'application/yaml',
+    '.scn': 'application/octet-stream',
+    '.tif': 'image/tiff',
+    '.tiff': 'image/tiff',
+    '.csv': 'text/csv',
+    '.json': 'application/json',
+    '.pdf': 'application/pdf',
+    '.png': 'image/png',
+    '.txt': 'text/plain',
+    '.xls': 'application/vnd.ms-excel',
+    '.xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+}
+
+
 def normalize_media_type(filename_or_type):
     """Normalize a guessed or explicit media type to match envelope.v1.schema.json."""
-    guessed = mimetypes.guess_type(str(filename_or_type))[0]
-    raw = guessed or (str(filename_or_type) if '/' in str(filename_or_type) else 'application/octet-stream')
+    s = str(filename_or_type)
+    ext = os.path.splitext(s)[1].lower()
+    if ext in _EXTRA_MEDIA_TYPES and '/' not in s:
+        return _EXTRA_MEDIA_TYPES[ext]
+    guessed = mimetypes.guess_type(s)[0]
+    raw = guessed or (_EXTRA_MEDIA_TYPES.get(ext)) or (s if '/' in s else 'application/octet-stream')
     norm = raw.split(';', 1)[0].strip().lower()
     return norm if MEDIA_TYPE_RE.fullmatch(norm) else 'application/octet-stream'
 
 
-def sha256(path):
-    reject_symlink_path(path)
+def sha256_and_size(path):
+    """Compute (sha256_hex, size_bytes) of a regular file opened with O_NOFOLLOW (refusing symlinks & FIFOs)."""
+    fh, size_bytes = open_regular_nofollow(path)
     h = hashlib.sha256()
-    with open(path, 'rb') as fh:
+    total = 0
+    with fh:
         for block in iter(lambda: fh.read(1 << 20), b''):
             h.update(block)
-    return h.hexdigest()
+            total += len(block)
+    return h.hexdigest(), total
+
+
+def sha256(path):
+    return sha256_and_size(path)[0]
+
+
+def _reject_json_constant(token):
+    raise ValueError(f'non-standard JSON token {token!r} is forbidden')
+
+
+def _reject_duplicate_json_keys(pairs):
+    out = {}
+    for k, v in pairs:
+        if not isinstance(k, str) or not k:
+            raise ValueError(f'invalid empty or non-string JSON key {k!r}')
+        if k in out:
+            raise ValueError(f'duplicate JSON key {k!r}')
+        out[k] = v
+    return out
+
+
+def strict_json_loads(raw):
+    """Parse strict RFC 8259 JSON, rejecting NaN/Infinity constants and duplicate object keys."""
+    if isinstance(raw, (bytes, bytearray)):
+        raw = raw.decode('utf-8')
+    return json.loads(raw, parse_constant=_reject_json_constant, object_pairs_hook=_reject_duplicate_json_keys)
+
+
+class _StrictYamlLoader(yaml.SafeLoader):
+    pass
+
+
+def _construct_strict_yaml_mapping(loader, node, deep=False):
+    loader.flatten_mapping(node)
+    mapping = {}
+    for key_node, value_node in node.value:
+        key = loader.construct_object(key_node, deep=deep)
+        if not isinstance(key, str) or not key.strip() or key != key.strip():
+            raise SkillError('INVALID_ARGUMENT', f'malformed YAML key {key!r}: keys must be trimmed non-empty strings')
+        if key in mapping:
+            raise SkillError('INVALID_ARGUMENT', f'duplicate YAML key {key!r}')
+        mapping[key] = loader.construct_object(value_node, deep=deep)
+    return mapping
+
+
+_StrictYamlLoader.add_constructor(yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, _construct_strict_yaml_mapping)
+
+
+def parse_strict_yaml(text, source_name='config.yaml'):
+    """Parse YAML config strictly: top-level mapping required, duplicate or non-string/untrimmed keys fail closed."""
+    try:
+        doc = yaml.load(text, Loader=_StrictYamlLoader)
+    except SkillError:
+        raise
+    except yaml.YAMLError as exc:
+        first_line = str(exc).splitlines()[0][:200]
+        raise SkillError('INVALID_ARGUMENT', f'{source_name}: malformed YAML syntax ({first_line})') from None
+    if not isinstance(doc, dict):
+        raise SkillError('INVALID_ARGUMENT', f'{source_name}: top-level YAML document must be a mapping')
+    return doc
+
+
+def load_strict_yaml(path):
+    """Read a regular non-symlink YAML file via O_NOFOLLOW and parse strictly."""
+    fh, _ = open_regular_nofollow(path)
+    with fh:
+        raw = fh.read()
+    try:
+        text = raw.decode('utf-8')
+    except UnicodeDecodeError as exc:
+        raise SkillError('INVALID_ARGUMENT', f'{os.path.basename(os.fspath(path))}: invalid UTF-8 in YAML ({exc})') from None
+    return parse_strict_yaml(text, source_name=os.path.basename(os.fspath(path)))
+
+
+def require_mapping_keys(obj, where, allowed, required=()):
+    """Fail closed with SkillError if obj is not a dict, is missing required keys, or contains unknown keys."""
+    if not isinstance(obj, dict):
+        raise SkillError('INVALID_ARGUMENT', f'{where}: expected a mapping, got {type(obj).__name__}')
+    for k in obj:
+        if not isinstance(k, str) or not k.strip() or k != k.strip():
+            raise SkillError('INVALID_ARGUMENT', f'{where}: malformed key {k!r}')
+    extra = set(obj.keys()) - set(allowed)
+    if extra:
+        raise SkillError('INVALID_ARGUMENT', f'{where}: unknown key(s): {", ".join(sorted(map(str, extra)))}')
+    missing = [k for k in required if k not in obj or obj[k] is None]
+    if missing:
+        raise SkillError('INVALID_ARGUMENT', f'{where}: missing required key(s): {", ".join(missing)}')
+    return obj
 
 
 def uuid7():
@@ -496,25 +686,34 @@ def validate_envelope(doc):
 
 def study_state(cfg):
     """EXPLORATORY unless the config names the plan that was fixed before the data were seen."""
-    st = cfg.get('study') or {}
-    state = st.get('state', 'EXPLORATORY')
+    if not isinstance(cfg, dict):
+        raise SkillError('INVALID_ARGUMENT', 'config must be a mapping')
+    raw_st = cfg.get('study')
+    if raw_st is None:
+        return 'EXPLORATORY'
+    require_mapping_keys(raw_st, 'study', ALLOWED_STUDY_KEYS)
+    state = raw_st.get('state', 'EXPLORATORY')
     if state not in STUDY_STATES:
         raise SkillError('INVALID_ARGUMENT', f'study.state must be one of {", ".join(STUDY_STATES)}')
-    if state != 'EXPLORATORY' and not re.fullmatch(r'[0-9a-f]{64}', str(st.get('plan_sha256', ''))):
+    if state != 'EXPLORATORY' and not re.fullmatch(r'[0-9a-f]{64}', str(raw_st.get('plan_sha256', ''))):
         raise SkillError('INVALID_ARGUMENT', f'study.state {state} needs study.plan_sha256, the SHA-256 of the written plan')
+    if 'plan_sha256' in raw_st and raw_st['plan_sha256'] is not None:
+        if not isinstance(raw_st['plan_sha256'], str) or not SHA256_RE.fullmatch(raw_st['plan_sha256']):
+            raise SkillError('INVALID_ARGUMENT', 'study.plan_sha256 must be a 64-character lowercase hex SHA-256')
     return state
 
 
 # ------------------------------------------------------------------ run record
 class Run:
     def __init__(self, tool, outdir, cfg=None):
-        cfg = cfg or {}
-        raw_outdir = os.path.abspath(os.fspath(outdir))
-        if os.path.islink(raw_outdir):
-            raise SkillError('INVALID_ARGUMENT', f'refusing symlinked output directory: {os.path.basename(raw_outdir)}')
+        if cfg is None:
+            cfg = {}
+        elif not isinstance(cfg, dict):
+            raise SkillError('INVALID_ARGUMENT', 'config must be a mapping')
+        raw_outdir = check_no_symlink_ancestors(outdir)
         self.tool, self.outdir = tool, raw_outdir
         self.state = study_state(cfg)
-        self.design = check_design(cfg['design']) if cfg.get('design') else None
+        self.design = check_design(cfg['design']) if cfg.get('design') is not None else None
         self.calibration = dict(status='refused', umPerPx=None, source='missing', missingReason='no image scale in this analysis')
         self.controls = dict(present=[], missing=[])
         self.checks, self.metrics, self.tables, self.inputs, self.handles = [], [], [], [], {}
