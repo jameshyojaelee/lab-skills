@@ -15,13 +15,16 @@ Per library:
   size-corrected nM = mean undiluted pM x standard size / library size / 1000
   fluorometric nM   = ng/ul x 1e6 / (660 x library size)  (if given), and the qPCR / fluorometric ratio
 """
-import argparse, csv, glob, os, re, sys
+import argparse, csv, glob, math, os, re, sys
 import numpy as np
 import yaml
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), '..', '..', '..', '_shared'))
 import labstyle
 import osi_run
+from osi_run import SkillError, number
+
+ROWS = 'ABCDEFGHIJKLMNOP'
 
 
 def norm_well(w):
@@ -31,13 +34,20 @@ def norm_well(w):
 
 def expand(spec):
     if isinstance(spec, list):
-        return [norm_well(w) for s in spec for w in expand(s)] if any('-' in str(s) for s in spec) else [norm_well(s) for s in spec]
-    m = re.fullmatch(r'([A-P])(\d+)-([A-P])(\d+)', str(spec).strip())
+        out = []
+        for s in spec:
+            out.extend(expand(s))
+        return out
+    s_str = str(spec).strip()
+    if ',' in s_str:
+        return expand([part.strip() for part in s_str.split(',') if part.strip()])
+    m = re.fullmatch(r'\s*([A-Pa-p])0*(\d+)\s*-\s*([A-Pa-p])0*(\d+)\s*', s_str)
     if m:
-        R = 'ABCDEFGHIJKLMNOP'
-        return [f'{r}{c}' for c in range(int(m.group(2)), int(m.group(4)) + 1)
-                for r in R[R.index(m.group(1)):R.index(m.group(3)) + 1]]
-    return [norm_well(spec)]
+        r0, c0, r1, c1 = m.group(1).upper(), int(m.group(2)), m.group(3).upper(), int(m.group(4))
+        if ROWS.index(r0) > ROWS.index(r1) or c0 > c1 or c0 < 1 or c1 > 24:
+            raise SkillError('INVALID_ARGUMENT', f'invalid or reversed well range: {spec}')
+        return [f'{r}{c}' for c in range(c0, c1 + 1) for r in ROWS[ROWS.index(r0):ROWS.index(r1) + 1]]
+    return [norm_well(s_str)]
 
 
 def find(d, pattern):
@@ -53,16 +63,27 @@ def read_cq(cfg, export_dir):
         with open(p, newline='', encoding='utf-8-sig') as fh:
             for r in csv.DictReader(fh):
                 try:
-                    out[norm_well(r['Well'])] = float(r['Cq'])
+                    val = float(r['Cq'])
+                    out[norm_well(r['Well'])] = val if math.isfinite(val) else float('nan')
                 except (ValueError, KeyError, TypeError):
                     out[norm_well(r.get('Well', ''))] = float('nan')
         return out, p
     import pandas as pd   # QuantStudio .xls/.xlsx
     p = p or find(export_dir, '*.xls*')
+    if not p or not os.path.exists(p):
+        raise SkillError('NOT_FOUND', 'no Cq CSV or QuantStudio Excel export found')
     raw = pd.read_excel(p, sheet_name='Results', header=None)
-    i = raw.index[raw[0].astype(str).str.strip() == 'Well'][0]
+    hits = raw.index[raw[0].astype(str).str.strip() == 'Well']
+    if not len(hits):
+        raise SkillError('INVALID_ARGUMENT', 'Results sheet has no header row starting with Well')
+    i = hits[0]
     df = raw.iloc[i + 1:]; df.columns = raw.iloc[i].astype(str).str.strip()
-    return {norm_well(w): pd.to_numeric(c, errors='coerce') for w, c in zip(df['Well Position'], df[cfg.get('ct_column', 'CT')])}, p
+    out = {}
+    for w, c in zip(df['Well Position'], df[cfg.get('ct_column', 'CT')]):
+        val = pd.to_numeric(c, errors='coerce')
+        fval = float(val) if pd.notna(val) else float('nan')
+        out[norm_well(w)] = fval if math.isfinite(fval) else float('nan')
+    return out, p
 
 
 def read_melt(export_dir):
@@ -72,8 +93,10 @@ def read_melt(export_dir):
         with open(p, newline='', encoding='utf-8-sig') as fh:
             for r in csv.DictReader(fh):
                 try:
-                    out.setdefault(norm_well(r['Well']), []).append(float(r['Melt Temperature']))
-                except (ValueError, TypeError):
+                    tm = float(r['Melt Temperature'])
+                    if math.isfinite(tm):
+                        out.setdefault(norm_well(r['Well']), []).append(tm)
+                except (ValueError, TypeError, KeyError):
                     pass
     return out
 
@@ -93,14 +116,56 @@ def read_amp(export_dir):
 def limits(per, fit):
     """Undiluted pM as (value, bound). Dilutions inside the standard range give a plain mean. When none is
     inside, the end of the curve gives a limit: '>=' if the wells are above it, '<=' if below or without a Cq."""
+    if not per:
+        return float('nan'), '~'
     ok = [p['pM_undiluted'] for p in per if p['in_range']]
     if ok:
         return float(np.mean(ok)), ''
     lo_cq, hi_cq = fit['cq_range']
     pm = lambda c: 10 ** ((c - fit['intercept']) / fit['slope'])
-    above = [pm(lo_cq) * p['fold'] for p in per if p['cq_mean'] < lo_cq]
-    below = [pm(hi_cq) * p['fold'] for p in per if not p['cq_mean'] < lo_cq]
+    above = [pm(lo_cq) * p['fold'] for p in per if np.isfinite(p['cq_mean']) and p['cq_mean'] < lo_cq]
+    below = [pm(hi_cq) * p['fold'] for p in per if not (np.isfinite(p['cq_mean']) and p['cq_mean'] < lo_cq)]
     return (float('nan'), '~') if above and below else (max(above), '>=') if above else (min(below), '<=')
+
+
+def _validate_config(cfg):
+    if not isinstance(cfg, dict) or not isinstance(cfg.get('standards'), dict):
+        raise SkillError('INVALID_ARGUMENT', 'config must contain a standards mapping')
+    st = cfg['standards']
+    if st.get('size_bp') is not None:
+        st['size_bp'] = float(number(st['size_bp'], 'standards.size_bp'))
+    if 'levels' in st:
+        if not isinstance(st['levels'], list) or not st['levels']:
+            raise SkillError('INVALID_ARGUMENT', 'standards.levels must be a non-empty list')
+        for idx, lv in enumerate(st['levels']):
+            if not isinstance(lv, dict) or 'pM' not in lv or 'wells' not in lv:
+                raise SkillError('INVALID_ARGUMENT', f'standards.levels[{idx}] requires pM and wells')
+            lv['pM'] = float(number(lv['pM'], f'standards.levels[{idx}].pM'))
+    elif 'pM' in st and 'wells' in st:
+        if not isinstance(st['pM'], list) or not st['pM']:
+            raise SkillError('INVALID_ARGUMENT', 'standards.pM must be a non-empty list')
+        st['pM'] = [float(number(p, f'standards.pM[{i}]')) for i, p in enumerate(st['pM'])]
+    else:
+        raise SkillError('INVALID_ARGUMENT', 'standards requires levels or pM + wells')
+
+    libs = cfg.get('libraries')
+    if not isinstance(libs, list) or not libs:
+        raise SkillError('INVALID_ARGUMENT', 'libraries must be a non-empty list')
+    for idx, s in enumerate(libs):
+        if not isinstance(s, dict) or not s.get('name'):
+            raise SkillError('INVALID_ARGUMENT', f'libraries[{idx}] requires name')
+        where = f"libraries.{s['name']}"
+        s['size_bp'] = float(number(s.get('size_bp'), f'{where}.size_bp'))
+        if s.get('fluorometric_ng_ul') is not None:
+            s['fluorometric_ng_ul'] = float(number(s['fluorometric_ng_ul'], f'{where}.fluorometric_ng_ul'))
+        dils = s.get('dilutions')
+        if not isinstance(dils, list) or not dils:
+            raise SkillError('INVALID_ARGUMENT', f'{where}.dilutions must be a non-empty list')
+        for didx, d in enumerate(dils):
+            if not isinstance(d, dict) or 'wells' not in d:
+                raise SkillError('INVALID_ARGUMENT', f'{where}.dilutions[{didx}] requires fold and wells')
+            d['fold'] = float(number(d.get('fold'), f'{where}.dilutions[{didx}].fold'))
+    return cfg
 
 
 def record(rec, cfg, fit, libs, pers, melt, cq):
@@ -111,32 +176,34 @@ def record(rec, cfg, fit, libs, pers, melt, cq):
     rec.check('standard_efficiency', 'pass' if 0.9 <= fit['efficiency'] <= 1.1 else 'flagged', detail='90 to 110%')
     rec.check('standard_r2', 'pass' if fit['r2'] >= 0.99 else 'flagged', detail='at least 0.99')
     rec.check('ntc_after_lowest_standard', 'missing_evidence' if not ntc or any(w not in cq for w in ntc)
-              else 'flagged' if any(cq[w] < fit['cq_range'][1] + 3 for w in ntc) else 'pass')
+              else 'flagged' if any(np.isfinite(cq[w]) and cq[w] < fit['cq_range'][1] + 3 for w in ntc) else 'pass')
     rec.metric('standard_efficiency', fit['efficiency'] * 100, '%')
     rec.metric('standard_r2', fit['r2'], '1')
     for r, per, s in zip(libs, pers, cfg['libraries']):
         name = r['name']
-        und, op = limits(per, fit)
+        op = r.get('bound') or ('~' if r.get('status') == 'refused' else '')
+        nM = r['nM_size_corrected']
         sds = [p['cq_sd'] for p in per if np.isfinite(p['cq_sd'])]
         rec.check('standard_range', 'pass' if all(p['in_range'] for p in per) else 'flagged', sample=name)
         rec.check('replicate_sd', 'missing_evidence' if not sds else 'pass' if max(sds) <= 0.2 else 'flagged', sample=name,
                   detail='at most 0.2 cycles')
-        rec.check('dilution_agreement', 'missing_evidence' if 'delta_cq' not in r
-                  else 'pass' if abs(r['delta_cq'] - r['delta_cq_expected']) <= 0.5 else 'flagged', sample=name)
+        rec.check('dilution_agreement', 'missing_evidence' if r.get('_max_dilution_gap') is None
+                  else 'pass' if r['_max_dilution_gap'] <= 0.5 else 'flagged', sample=name)
         peaks = [len(melt.get(w, [])) for d in s['dilutions'] for w in expand(d['wells'])]
         rec.check('single_melt_peak', 'flagged' if any(n > 1 for n in peaks) else 'pass' if all(peaks) else 'missing_evidence',
                   sample=name)
-        nM = und * fit['standard_size_bp'] / r['size_bp'] / 1000
         gone = ['a dilution inside the standard range'] if op == '~' else ()
-        rec.metric('library_concentration', nM, 'nmol/L', sample=name, bound=op, missing=gone)
+        rec.metric('library_concentration', nM, 'nmol/L', sample=name, bound='' if op == '~' else op, missing=gone)
         if r.get('fluorometric_nM'):
-            rec.metric('qpcr_over_fluorometric', nM / r['fluorometric_nM'], '1', sample=name, bound=op, claim='estimate', missing=gone)
+            ratio = (nM / r['fluorometric_nM']) if (nM is not None and np.isfinite(nM) and r['fluorometric_nM'] > 0) else float('nan')
+            rec.metric('qpcr_over_fluorometric', ratio, '1', sample=name, bound='' if op == '~' else op, claim='estimate', missing=gone)
     rec.table('libraries.csv', 'grouped')
     rec.table('standards.csv', 'xy')
 
 
 def run(cfg_path, export_dir=None, outdir=None, plots=True):
-    cfg = yaml.safe_load(open(cfg_path))
+    with open(cfg_path) as fh:
+        cfg = _validate_config(yaml.safe_load(fh))
     base = os.path.dirname(os.path.abspath(cfg_path))
     export_dir = export_dir or os.path.join(base, cfg.get('export_dir', '.'))
     outdir = outdir or os.path.join(base, cfg.get('outdir', 'library_quant_out'))
@@ -146,14 +213,24 @@ def run(cfg_path, export_dir=None, outdir=None, plots=True):
     rec_.input(cq_path)
     st = cfg['standards']
     sw = expand(st['wells']) if 'wells' in st else None
+    if 'levels' not in st and len(st['pM']) != len(sw):
+        raise SkillError('INVALID_ARGUMENT', 'standards.pM and standards.wells must have equal length')
     lv = st['levels'] if 'levels' in st else [dict(pM=float(p), wells=[w]) for p, w in zip(st['pM'], sw)]
     pts = [(float(l['pM']), cq.get(norm_well(w), np.nan)) for l in lv for w in expand(l['wells'])]
-    pts = [(p, c) for p, c in pts if np.isfinite(c)]
-    x = np.log10([p for p, _ in pts]); y = np.array([c for _, c in pts])
+    pts = [(p, c) for p, c in pts if np.isfinite(c) and np.isfinite(p) and p > 0]
+    if len(pts) < 2 or len({p for p, _ in pts}) < 2:
+        raise SkillError('INVALID_ARGUMENT', 'standard curve requires at least 2 distinct standard concentrations with finite Cq')
+    x = np.log10([p for p, _ in pts]); y = np.array([c for _, c in pts], dtype=float)
     slope, icpt = np.polyfit(x, y, 1)
     pred = slope * x + icpt
-    r2 = float(1 - ((y - pred) ** 2).sum() / ((y - y.mean()) ** 2).sum())
-    eff = float(10 ** (-1 / slope) - 1)
+    ss_tot = float(((y - y.mean()) ** 2).sum())
+    ss_res = float(((y - pred) ** 2).sum())
+    if not (np.isfinite(slope) and np.isfinite(icpt) and ss_tot > 0):
+        raise SkillError('INVALID_ARGUMENT', 'standard curve regression failed: degenerate or non-finite Cq values')
+    if slope >= 0:
+        raise SkillError('INVALID_ARGUMENT', f'invalid standard curve: slope {slope:.3f} >= 0 (Cq must decrease with higher pM)')
+    r2 = float(1.0 - ss_res / ss_tot)
+    eff = float(10.0 ** (-1.0 / slope) - 1.0)
     fit = dict(slope=float(slope), intercept=float(icpt), r2=r2, efficiency=eff, n=len(pts),
                cq_range=[float(y.min()), float(y.max())], standard_size_bp=float(st.get('size_bp', 452)))
     pm = lambda c: 10 ** ((c - icpt) / slope)
@@ -172,24 +249,52 @@ def run(cfg_path, export_dir=None, outdir=None, plots=True):
             c = np.array([cq.get(w, np.nan) for w in expand(d['wells'])], float)
             ok = c[np.isfinite(c)]
             mc = float(ok.mean()) if len(ok) else float('nan')
+            pw = pm(mc) if np.isfinite(mc) else float('nan')
             per.append(dict(fold=float(d['fold']), cq_mean=mc, cq_sd=float(ok.std(ddof=1)) if len(ok) > 1 else float('nan'),
-                            n=len(ok), pM_well=pm(mc), pM_undiluted=pm(mc) * float(d['fold']),
+                            n=len(ok), pM_well=pw, pM_undiluted=pw * float(d['fold']) if np.isfinite(pw) else float('nan'),
                             in_range=bool(fit['cq_range'][0] - 0.5 <= mc <= fit['cq_range'][1] + 0.5) if len(ok) else False))
-        use = [p for p in per if p['in_range']] or per
-        und = float(np.mean([p['pM_undiluted'] for p in use]))
-        nM = und * fit['standard_size_bp'] / size / 1000
-        rec = dict(name=s['name'], size_bp=size, nM_size_corrected=nM, pM_undiluted_uncorrected=und,
-                   dilutions_used=len(use))
+        und, bound_op = limits(per, fit)
+        if bound_op == '~' or not np.isfinite(und):
+            status, bound_field = 'refused', None
+            und_out, nM = float('nan'), float('nan')
+        else:
+            status = 'bound' if bound_op else 'measured'
+            bound_field = bound_op or None
+            und_out = und
+            nM = und * fit['standard_size_bp'] / size / 1000.0
+        n_in_range = sum(1 for p in per if p['in_range'])
+        rec = dict(
+            name=s['name'],
+            size_bp=size,
+            nM_size_corrected=nM,
+            pM_undiluted_uncorrected=und_out,
+            status=status,
+            bound=bound_field,
+            dilutions_used=n_in_range,
+        )
         for i, p in enumerate(per):
             rec.update({f'd{i+1}_fold': p['fold'], f'd{i+1}_cq': p['cq_mean'], f'd{i+1}_cq_sd': p['cq_sd'],
                         f'd{i+1}_pM_undiluted': p['pM_undiluted'], f'd{i+1}_in_range': p['in_range']})
-        if len(per) >= 2 and all(np.isfinite([per[0]['cq_mean'], per[1]['cq_mean']])):
-            dcq = per[1]['cq_mean'] - per[0]['cq_mean']
-            exp = np.log10(per[1]['fold'] / per[0]['fold']) * -slope
-            rec['delta_cq'] = dcq; rec['delta_cq_expected'] = float(exp)
-            rec['dilution_ratio'] = per[0]['pM_undiluted'] / per[1]['pM_undiluted']
-            if abs(dcq - exp) > 0.5:
-                warn.append(f"{s['name']}: dilutions differ by {dcq:.2f} cycles, expected {exp:.2f} (inhibition or pipetting)")
+
+        finite_per = [p for p in per if np.isfinite(p['cq_mean'])]
+        gaps = []
+        for idx_pair, (pa, pb) in enumerate(zip(finite_per, finite_per[1:])):
+            dcq = pb['cq_mean'] - pa['cq_mean']
+            exp_dcq = float(np.log10(pb['fold'] / pa['fold']) * -slope)
+            gap = abs(dcq - exp_dcq)
+            gaps.append(gap)
+            if idx_pair == 0:
+                rec['delta_cq'] = dcq
+                rec['delta_cq_expected'] = exp_dcq
+                rec['dilution_ratio'] = (
+                    pa['pM_undiluted'] / pb['pM_undiluted']
+                    if (np.isfinite(pb['pM_undiluted']) and pb['pM_undiluted'] > 0)
+                    else float('nan')
+                )
+            if gap > 0.5:
+                warn.append(f"{s['name']}: dilutions 1:{pa['fold']:g} vs 1:{pb['fold']:g} differ by {dcq:.2f} cycles, expected {exp_dcq:.2f} (inhibition or pipetting)")
+        rec['_max_dilution_gap'] = max(gaps) if gaps else None
+
         for p in per:
             if p['n'] and np.isfinite(p['cq_sd']) and p['cq_sd'] > 0.2:
                 warn.append(f"{s['name']} 1:{p['fold']:g}: replicate Cq SD {p['cq_sd']:.2f} > 0.2")
@@ -197,7 +302,8 @@ def run(cfg_path, export_dir=None, outdir=None, plots=True):
                 warn.append(f"{s['name']} 1:{p['fold']:g}: Cq {p['cq_mean']:.2f} outside the standard range, not used")
         if s.get('fluorometric_ng_ul') is not None:
             fl = float(s['fluorometric_ng_ul']) * 1e6 / (660 * size)
-            rec['fluorometric_nM'] = fl; rec['qpcr_over_fluorometric'] = nM / fl if fl else float('nan')
+            rec['fluorometric_nM'] = fl
+            rec['qpcr_over_fluorometric'] = (nM / fl) if (fl > 0 and np.isfinite(nM)) else float('nan')
         tms = [t for d in s['dilutions'] for w in expand(d['wells']) for t in melt.get(w, [])[:1]]
         if tms:
             rec['melt_tm_mean'] = float(np.mean(tms))
@@ -208,17 +314,19 @@ def run(cfg_path, export_dir=None, outdir=None, plots=True):
         for w in expand(c):
             if np.isfinite(cq.get(w, np.nan)) and cq[w] < fit['cq_range'][1] + 3:
                 warn.append(f'NTC {w} Cq {cq[w]:.1f} close to the lowest standard')
-    with open(os.path.join(outdir, 'libraries.csv'), 'w', newline='') as fh:
-        w = csv.DictWriter(fh, fieldnames=list(dict.fromkeys(k for r in libs for k in r))); w.writeheader(); w.writerows(libs)
-    with open(os.path.join(outdir, 'standards.csv'), 'w', newline='') as fh:
-        w = csv.writer(fh); w.writerow(['pM', 'Cq', 'residual'])
-        for (p, c), r in zip(pts, y - pred):
-            w.writerow([p, c, r])
     record(rec_, cfg, fit, libs, pers, melt, cq)
+    public_libs = [{k: v for k, v in r.items() if not k.startswith('_')} for r in libs]
+    osi_run.write_safe_csv(
+        os.path.join(outdir, 'libraries.csv'),
+        public_libs,
+        fieldnames=list(dict.fromkeys(k for r in public_libs for k in r)),
+    )
+    std_rows = [dict(pM=p, Cq=c, residual=float(r)) for (p, c), r in zip(pts, y - pred)]
+    osi_run.write_safe_csv(os.path.join(outdir, 'standards.csv'), std_rows, fieldnames=['pM', 'Cq', 'residual'])
     if plots:
-        plot(cfg, fit, pts, libs, read_amp(export_dir), lv, outdir)
-    rec_.write(dict(cq_file=os.path.basename(cq_path), standard_curve=fit, standard_tm=std_tm, libraries=libs, warnings=warn))
-    return fit, libs, warn
+        plot(cfg, fit, pts, public_libs, read_amp(export_dir), lv, outdir)
+    rec_.write(dict(cq_file=os.path.basename(cq_path), standard_curve=fit, standard_tm=std_tm, libraries=public_libs, warnings=warn))
+    return fit, public_libs, warn
 
 
 def plot(cfg, fit, pts, libs, amp, lv, outdir):
@@ -231,11 +339,13 @@ def plot(cfg, fit, pts, libs, amp, lv, outdir):
     A.plot(x, y, 'o', mfc='white', mec=labstyle.INK, ms=4, label='Standards')
     first = True
     for r in libs:
-        for i in (1, 2):
-            if f'd{i}_cq' in r and np.isfinite(r[f'd{i}_cq']):
-                A.plot((r[f'd{i}_cq'] - fit['intercept']) / fit['slope'], r[f'd{i}_cq'], 'o', color=labstyle.BLUE,
+        j = 1
+        while f'd{j}_cq' in r:
+            if np.isfinite(r[f'd{j}_cq']):
+                A.plot((r[f'd{j}_cq'] - fit['intercept']) / fit['slope'], r[f'd{j}_cq'], 'o', color=labstyle.BLUE,
                        ms=3, label='Libraries' if first else None)
                 first = False
+            j += 1
     A.set_xlabel('log$_{10}$ pM in well'); A.set_ylabel('Cq'); A.set_title('Standard curve')
     A.legend(loc='lower left')
     A.text(0.97, 0.95, f"efficiency {fit['efficiency']*100:.1f}%, R² {fit['r2']:.4f}", transform=A.transAxes,
@@ -256,22 +366,37 @@ def plot(cfg, fit, pts, libs, amp, lv, outdir):
         'the curve at each dilution. Amplification: black = standards, blue = libraries.'))
     fig, ax = labstyle.figure('single' if len(libs) <= 6 else 'double', ncols=1)
     xi = np.arange(len(libs)); two = any('fluorometric_nM' in r for r in libs); w = 0.38 if two else 0.6
-    bars = ax.bar(xi - (w / 2 if two else 0), [r['nM_size_corrected'] for r in libs], w, color=labstyle.BLUE,
-                  label='qPCR, size-corrected')
+    vals = [
+        r['nM_size_corrected']
+        if (r['nM_size_corrected'] is not None and np.isfinite(r['nM_size_corrected']) and r['nM_size_corrected'] > 0)
+        else np.nan
+        for r in libs
+    ]
+    bars = ax.bar(xi - (w / 2 if two else 0), vals, w, color=labstyle.BLUE, label='qPCR, size-corrected')
+    fl_vals = [r.get('fluorometric_nM', np.nan) for r in libs]
     if two:
-        ax.bar(xi + w / 2, [r.get('fluorometric_nM', np.nan) for r in libs], w, color=labstyle.STAGES[2],
-               label='Fluorometric')
+        ax.bar(xi + w / 2, fl_vals, w, color=labstyle.STAGES[2], label='Fluorometric')
         ax.legend(loc='upper left')
-    ax.set_yscale('log'); ax.set_ylabel('Undiluted library (nM)')
-    for b in bars:
+    finite_pos = [v for v in vals + (fl_vals if two else []) if np.isfinite(v) and v > 0]
+    if finite_pos:
+        ax.set_yscale('log')
+        lo_y = min(finite_pos) * 0.4
+        hi_y = max(finite_pos) * (8.0 if two else 2.5)
+        ax.set_ylim(lo_y, hi_y)
+    ax.set_ylabel('Undiluted library (nM)')
+    for r, b in zip(libs, bars):
         v = b.get_height()
-        ax.annotate(f'{v:.0f}' if v >= 10 else f'{v:.2g}', (b.get_x() + b.get_width() / 2, b.get_height()), xytext=(0, 1),
+        if not (np.isfinite(v) and v > 0):
+            continue
+        pref = '≥' if r.get('bound') == '>=' else '≤' if r.get('bound') == '<=' else ''
+        label_txt = pref + (f'{v:.0f}' if v >= 10 else f'{v:.2g}')
+        ax.annotate(label_txt, (b.get_x() + b.get_width() / 2, v), xytext=(0, 1),
                     textcoords='offset points', ha='center', va='bottom', fontsize=7)
     ax.set_xticks(xi); ax.set_xticklabels([r['name'] for r in libs], rotation=45 if len(libs) > 4 else 0,
                                           ha='right' if len(libs) > 4 else 'center')
     labstyle.save(fig, os.path.join(outdir, 'library_quant'), caption=(
-        'Undiluted library concentration. qPCR: mean of in-range dilutions x fold, x standard size / library size. '
-        'Fluorometric: ng/µl x 1e6 / (660 x library size).'))
+        'Undiluted library concentration. qPCR: mean of in-range dilutions x fold, x standard size / library size '
+        '(or bounded at the curve limit when outside range). Fluorometric: ng/µl x 1e6 / (660 x library size).'))
 
 
 def main():
@@ -282,7 +407,9 @@ def main():
     print(f"standard curve: slope {fit['slope']:.3f}  efficiency {fit['efficiency']*100:.1f}%  R2 {fit['r2']:.5f}")
     for r in libs:
         extra = f"  fluorometric {r['fluorometric_nM']:.2f} nM (ratio {r['qpcr_over_fluorometric']:.2f})" if 'fluorometric_nM' in r else ''
-        print(f"{r['name']:16s} {r['nM_size_corrected']:9.3f} nM  ({r['size_bp']:.0f} bp){extra}")
+        nm_val = r['nM_size_corrected']
+        nm_str = f"{(r.get('bound') or '')}{nm_val:.3f}" if (nm_val is not None and np.isfinite(nm_val)) else 'refused'
+        print(f"{r['name']:16s} {nm_str:>9s} nM  ({r['size_bp']:.0f} bp){extra}")
     for x in warn:
         print('WARNING', x)
 

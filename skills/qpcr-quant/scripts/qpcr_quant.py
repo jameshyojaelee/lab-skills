@@ -50,10 +50,15 @@ def expand_wells(spec):
     m = re.fullmatch(r'([A-P])(\d+)-([A-P])(\d+)', spec)
     if m:
         r0, c0, r1, c1 = m.group(1), int(m.group(2)), m.group(3), int(m.group(4))
+        if ROWS.index(r0) > ROWS.index(r1) or c0 > c1 or c0 < 1 or c1 > 24:
+            raise SkillError('INVALID_ARGUMENT', f'invalid or reversed well range: {spec}')
         return [f'{r}{c}' for c in range(c0, c1 + 1) for r in ROWS[ROWS.index(r0):ROWS.index(r1) + 1]]
     m = re.fullmatch(r'rows:([A-P]+)\s+col:(\d+)', spec)
     if m:
-        return [f'{r}{m.group(2)}' for r in m.group(1)]
+        col_n = int(m.group(2))
+        if col_n < 1 or col_n > 24:
+            raise SkillError('INVALID_ARGUMENT', f'invalid column in well spec: {spec}')
+        return [f'{r}{col_n}' for r in m.group(1)]
     if ',' in spec:
         return expand_wells([s.strip() for s in spec.split(',')])
     return [spec]
@@ -67,7 +72,7 @@ def require(df, sheet, *columns):
 
 def load_wells(export, ct_col='CT'):
     """Returns (wells, melt_import). A run without a melt sheet is 'missing_evidence'; a melt sheet that is there
-    but cannot be read is 'import_error'. Neither is a pass."""
+    but cannot be read is 'import_error'. Neither is a pass. Preserves ALL melt peaks per well."""
     try:
         sheets = pd.ExcelFile(export).sheet_names
         if 'Results' not in sheets:
@@ -77,8 +82,11 @@ def load_wells(export, ct_col='CT'):
     except ValueError as e:
         raise SkillError('INVALID_ARGUMENT', f'{e} (set ct_column if the Ct column has another name)') from None
     r['well'] = r['Well Position'].astype(str).str.strip()
-    r['Ct'] = pd.to_numeric(r[ct_col], errors='coerce')
+    ct_vals = pd.to_numeric(r[ct_col], errors='coerce')
+    r['Ct'] = np.where(np.isfinite(ct_vals), ct_vals, np.nan)
     r['Tm'] = np.nan
+    r['Tm_peaks'] = ''
+    r['_tms'] = [[] for _ in range(len(r))]
     melt = dict(status='ok', reason=None)
     if 'Melt Curve Result' not in sheets:
         melt = dict(status='missing_evidence', reason='no Melt Curve Result sheet in the export')
@@ -87,26 +95,51 @@ def load_wells(export, ct_col='CT'):
             m = read_sheet(export, 'Melt Curve Result')
             require(m, 'Melt Curve Result', 'Well Position', 'Tm')
             m['well'] = m['Well Position'].astype(str).str.strip()
-            m['Tm'] = pd.to_numeric(m['Tm'], errors='coerce')
-            r['Tm'] = r.well.map(m.drop_duplicates('well').set_index('well').Tm)
+            tm_vals = pd.to_numeric(m['Tm'], errors='coerce')
+            m['Tm'] = np.where(np.isfinite(tm_vals), tm_vals, np.nan)
+            peaks_by_well = (
+                m.dropna(subset=['Tm'])
+                .groupby('well', sort=False)['Tm']
+                .apply(lambda s: [float(x) for x in s if np.isfinite(x)])
+                .to_dict()
+            )
+            r['_tms'] = [peaks_by_well.get(w, []) for w in r['well']]
+            r['Tm'] = [tms[0] if tms else np.nan for tms in r['_tms']]
+            r['Tm_peaks'] = [';'.join(f'{x:g}' for x in tms) for tms in r['_tms']]
         except Exception as e:
             melt = dict(status='import_error', reason=str(e))
-    return r[['well', 'Ct', 'Tm']], melt
+    return r[['well', 'Ct', 'Tm', 'Tm_peaks', '_tms']].copy(), melt
 
 
 def melt_status(wells, melt, mc):
-    """Per well: pass / fail against product_tm, not_evaluated without one, else why there is no Tm."""
+    """Per well: pass (all peaks within product_tm+-tol), fail (any off-target/dimer peak),
+    not_evaluated without product_tm, else why there is no Tm. Also returns has_product_peak mask."""
     absent = 'import_error' if melt['status'] == 'import_error' else 'missing_evidence'
-    if mc.get('product_tm') is None:
-        return np.where(wells.Tm.isna(), absent, 'not_evaluated')
-    ok = (wells.Tm - mc['product_tm']).abs() <= mc.get('tolerance', 1.5)
-    return np.where(wells.Tm.isna(), absent, np.where(ok, 'pass', 'fail'))
+    ptm = mc.get('product_tm')
+    tol = mc.get('tolerance', 1.5)
+    statuses = []
+    has_product = []
+    for tms in wells['_tms']:
+        if not tms:
+            statuses.append(absent)
+            has_product.append(False)
+        elif ptm is None:
+            statuses.append('not_evaluated')
+            has_product.append(False)
+        else:
+            any_ok = any(abs(t - ptm) <= tol for t in tms)
+            all_ok = all(abs(t - ptm) <= tol for t in tms)
+            statuses.append('pass' if all_ok else 'fail')
+            has_product.append(any_ok)
+    return np.array(statuses, dtype=object), np.array(has_product, dtype=bool)
 
 
 def read_config(path):
     """Load the layout and turn every numeric field into a number, or stop and name the field."""
     with open(path) as fh:
         cfg = yaml.safe_load(fh)
+    if not isinstance(cfg, dict) or 'standards' not in cfg:
+        raise SkillError('INVALID_ARGUMENT', 'config must be a YAML mapping containing standards')
 
     def cast(d, where, *keys, positive=True):
         for k in keys:
@@ -162,14 +195,25 @@ def standard_copies(st):
 def fit_standards(wells, st):
     cp = standard_copies(st)
     s = wells[wells.well.isin(cp)].copy()
-    s['copies'] = s.well.map(cp); s['log10_copies'] = np.log10(s.copies)
-    s = s.dropna(subset=['Ct'])
-    slope, icpt = np.polyfit(s.log10_copies, s.Ct, 1)
-    pred = slope * s.log10_copies + icpt
-    r2 = 1 - ((s.Ct - pred) ** 2).sum() / ((s.Ct - s.Ct.mean()) ** 2).sum()
-    eff = 10 ** (-1 / slope) - 1
-    s['residual'] = s.Ct - pred
-    return s, dict(slope=float(slope), intercept=float(icpt), r2=float(r2), efficiency=float(eff),
+    s['copies'] = s.well.map(cp)
+    s['log10_copies'] = np.log10(s.copies)
+    s = s[np.isfinite(s.Ct) & np.isfinite(s.log10_copies)].copy()
+    if len(s) < 2 or s.log10_copies.nunique() < 2:
+        raise SkillError('INVALID_ARGUMENT', 'standard curve requires at least 2 distinct standard concentrations with finite Ct')
+    x = s.log10_copies.to_numpy(dtype=float)
+    y = s.Ct.to_numpy(dtype=float)
+    slope, icpt = np.polyfit(x, y, 1)
+    pred = slope * x + icpt
+    ss_tot = float(((y - y.mean()) ** 2).sum())
+    ss_res = float(((y - pred) ** 2).sum())
+    if not (np.isfinite(slope) and np.isfinite(icpt) and ss_tot > 0):
+        raise SkillError('INVALID_ARGUMENT', 'standard curve regression failed: degenerate or non-finite Ct values')
+    if slope >= 0:
+        raise SkillError('INVALID_ARGUMENT', f'invalid standard curve: slope {slope:.3f} >= 0 (Ct must decrease with higher copy number)')
+    r2 = float(1.0 - ss_res / ss_tot)
+    eff = float(10.0 ** (-1.0 / slope) - 1.0)
+    s['residual'] = y - pred
+    return s, dict(slope=float(slope), intercept=float(icpt), r2=r2, efficiency=eff,
                    n=int(len(s)), range_copies=[float(s.copies.min()), float(s.copies.max())])
 
 
@@ -183,7 +227,12 @@ def auto_threshold(ct, min_gap=1.5):
 
 
 def poisson_table(k, lam_planned):
-    n = len(k); lam = -np.log(max((k == 0).mean(), 1e-9))
+    n = len(k)
+    if n == 0:
+        return pd.DataFrame(dict(beads=['0', '1', '2', '>=3'], observed=[0, 0, 0, 0],
+                                 expected_planned=np.nan, expected_fitted=np.nan)), 0.0
+    zero_frac = float((k == 0).mean())
+    lam = 0.0 if zero_frac >= 1.0 else float(-np.log(max(zero_frac, 1e-9)))
     def exp_counts(l):
         p = [exp(-l) * l ** i / factorial(i) for i in range(3)]
         return np.array(p + [1 - sum(p)]) * n
@@ -200,21 +249,39 @@ def single_bead(wells, g, q, unit=None):
     if thr == 'auto':
         thr = auto_threshold(d.Ct.values, g.get('min_gap', 1.5))
         if thr is None:
-            sys.exit(f"group {g['name']}: no Ct gap >= min_gap; set threshold by hand")
+            raise SkillError('INVALID_ARGUMENT', f"group {g['name']}: no Ct gap >= min_gap; set threshold by hand")
     d['copies'] = q(d.Ct)
-    d['bead'] = d.Ct < thr
-    bg = float(d.loc[~d.bead, 'copies'].median()) if (~d.bead).any() else 0.0
+    d['bead'] = np.isfinite(d.Ct) & (d.Ct < thr)
+    # Empty (~d.bead) wells with Undetermined (NaN) Ct have 0.0 copies, never NaN
+    if (~d.bead).any():
+        empty_copies = d.loc[~d.bead, 'copies'].fillna(0.0)
+        bg = float(empty_copies.median())
+        if not np.isfinite(bg) or bg < 0:
+            bg = 0.0
+    else:
+        bg = 0.0
     d['copies_minus_bg'] = d.copies - bg
     # unit = copies of one bead; from this block's median unless given (use a low-lambda block)
-    unit = unit or float(d.loc[d.bead, 'copies_minus_bg'].median())
-    d['beads_est'] = np.where(d.bead, np.maximum(1, np.rint(d.copies_minus_bg / unit)), 0).astype(int)
-    d['per_bead'] = np.where(d.bead, d.copies_minus_bg / d.beads_est.clip(lower=1), np.nan)
-    per = d.loc[d.bead, 'per_bead']
+    if unit is None or not np.isfinite(unit) or unit <= 0:
+        pos_beads = d.loc[d.bead, 'copies_minus_bg']
+        pos_beads = pos_beads[np.isfinite(pos_beads) & (pos_beads > 0)]
+        unit = float(pos_beads.median()) if len(pos_beads) else None
+    if unit is None or not np.isfinite(unit) or unit <= 0:
+        d['beads_est'] = np.zeros(len(d), dtype=int)
+        d['per_bead'] = np.nan
+    else:
+        valid_bead = d.bead & np.isfinite(d.copies_minus_bg)
+        ratio = np.where(valid_bead, d.copies_minus_bg / unit, 0.0)
+        ratio = np.where(np.isfinite(ratio), ratio, 0.0)
+        d['beads_est'] = np.where(valid_bead, np.maximum(1.0, np.rint(ratio)), 0.0).astype(int)
+        d['per_bead'] = np.where(valid_bead, d.copies_minus_bg / d.beads_est.clip(lower=1), np.nan)
+    per = d.loc[d.bead, 'per_bead'].dropna()
+    per = per[np.isfinite(per)]
     tab, lam = poisson_table(d.beads_est.values, g.get('lambda_planned'))
     res = dict(threshold=float(thr), wells=int(len(d)), bead_wells=int(d.bead.sum()),
                background_copies=bg, per_bead_median=float(per.median()) if len(per) else None,
                per_bead_mean=float(per.mean()) if len(per) else None,
-               per_bead_cv=float(per.std() / per.mean()) if len(per) > 1 else None,
+               per_bead_cv=float(per.std() / per.mean()) if len(per) > 1 and per.mean() else None,
                lambda_fitted=lam, lambda_planned=g.get('lambda_planned'), unit_copies=unit)
     return d, tab, res
 
@@ -239,7 +306,6 @@ def bulk(wells, g, q):
 
 # ------------------------------------------------------------------ plots (rules: _shared/FIGURES.md)
 def plots(cfg, wells, s, fit, sb, bk, outdir, amp=None, melt=None):
-    import matplotlib.pyplot as plt
     rng = np.random.default_rng(1)
     std = set(s.well)
     # ---- QC: standard curve, amplification, melt, plate map
@@ -262,7 +328,9 @@ def plots(cfg, wells, s, fit, sb, bk, outdir, amp=None, melt=None):
     if melt is not None:
         melt = melt.copy(); melt['T'] = pd.to_numeric(melt['Temperature']); melt['d'] = pd.to_numeric(melt['Derivative'])
         for w, sx in melt.groupby('Well Position'):
-            C.plot(sx['T'], sx.d / sx.d.max(), lw=0.4, alpha=0.6, color=labstyle.INK if w in std else labstyle.BLUE)
+            mx = sx.d.max()
+            if mx and np.isfinite(mx):
+                C.plot(sx['T'], sx.d / mx, lw=0.4, alpha=0.6, color=labstyle.INK if w in std else labstyle.BLUE)
         C.set_xlabel('Temperature (°C)'); C.set_ylabel('−dF/dT (norm.)')
     else:
         labstyle.empty(C, 'melt data not in export')
@@ -272,11 +340,12 @@ def plots(cfg, wells, s, fit, sb, bk, outdir, amp=None, melt=None):
     M = np.full((16, 24), np.nan)
     for _, w in wells.iterrows():
         m = re.fullmatch(r'([A-P])(\d+)', w.well)
-        if m and np.isfinite(w.Ct):
+        if m and np.isfinite(w.Ct) and 1 <= int(m.group(2)) <= 24:
             M[ROWS.index(m.group(1)), int(m.group(2)) - 1] = w.Ct
     cols = np.where(np.isfinite(M).any(0))[0]
     ncol = int(cols.max()) + 1 if len(cols) else 24
-    im = D.imshow(M[:, :ncol], cmap='Blues_r', vmin=np.nanmin(M), vmax=40, aspect='auto')
+    vmin = float(np.nanmin(M)) if np.isfinite(M).any() else 0.0
+    im = D.imshow(M[:, :ncol], cmap='Blues_r', vmin=vmin, vmax=40, aspect='auto')
     D.set_xticks(range(0, ncol, 2)); D.set_xticklabels(range(1, ncol + 1, 2))
     D.set_yticks(range(0, 16, 2)); D.set_yticklabels(list(ROWS)[::2]); D.tick_params(length=0)
     [sp.set_visible(False) for sp in D.spines.values()]
@@ -312,17 +381,23 @@ def plots(cfg, wells, s, fit, sb, bk, outdir, amp=None, melt=None):
         F.legend(loc='upper right'); F.set_title('Beads per well')
     xi, ticks = 0, []
     for name, (d, tab, res) in sb.items():
-        v = d.loc[d.bead, 'per_bead']
-        G.scatter(xi + rng.uniform(-0.15, 0.15, len(v)), v, s=6, lw=0, color=labstyle.BLUE)
-        G.hlines(v.median(), xi - 0.25, xi + 0.25, color=labstyle.INK, lw=0.8)
+        v = d.loc[d.bead, 'per_bead'].dropna()
+        v = v[np.isfinite(v) & (v > 0)]
+        if len(v):
+            G.scatter(xi + rng.uniform(-0.15, 0.15, len(v)), v, s=6, lw=0, color=labstyle.BLUE)
+            G.hlines(v.median(), xi - 0.25, xi + 0.25, color=labstyle.INK, lw=0.8)
         ticks.append(name.replace('_', ' ')); xi += 1
     if bk is not None and len(bk):
         for sn, dd in bk.groupby('sample', sort=False):
-            G.scatter(np.full(len(dd), xi) + rng.uniform(-0.12, 0.12, len(dd)), dd.per_bead, s=10,
-                      facecolor='white', edgecolor=labstyle.INK, lw=0.6)
-            G.hlines(dd.per_bead.mean(), xi - 0.25, xi + 0.25, color=labstyle.INK, lw=0.8)
+            pos_dd = dd.per_bead[np.isfinite(dd.per_bead) & (dd.per_bead > 0)]
+            if len(pos_dd):
+                G.scatter(np.full(len(pos_dd), xi) + rng.uniform(-0.12, 0.12, len(pos_dd)), pos_dd, s=10,
+                          facecolor='white', edgecolor=labstyle.INK, lw=0.6)
+                G.hlines(pos_dd.mean(), xi - 0.25, xi + 0.25, color=labstyle.INK, lw=0.8)
             ticks.append(str(dd.label.iloc[0])); xi += 1
-    G.set_yscale('log'); G.set_xticks(range(len(ticks))); G.set_xticklabels(ticks, rotation=30, ha='right')
+    if G.collections:
+        G.set_yscale('log')
+    G.set_xticks(range(len(ticks))); G.set_xticklabels(ticks, rotation=30, ha='right')
     G.set_ylabel('Copies per bead'); G.set_title('Copies per bead')
     labstyle.save(fig, os.path.join(outdir, 'qpcr_results'), caption=(
         'Ct per well: blue = bead wells (Ct below the dashed threshold), grey = no bead and controls (no Ct '
@@ -349,28 +424,45 @@ def record(rec, cfg, wells, fit, sb, bk, melt):
     rec.check('standard_efficiency', 'pass' if 0.9 <= fit['efficiency'] <= 1.1 else 'flagged', detail='90 to 110%')
     rec.check('standard_r2', 'pass' if fit['r2'] >= 0.99 else 'flagged', detail='at least 0.99')
 
-    # melt: every standard and sample well that amplified must show the product
+    # melt: every standard and sample well that amplified must show pure product (no dimer/off-target peaks)
     used = set(standard_copies(cfg['standards'])) | {w for d, _, _ in sb.values() for w in d.well} | set(bk.well if bk is not None else [])
     d = wells[wells.well.isin(used) & wells.Ct.notna()]
     n = d.melt_status.value_counts().to_dict()
     worst = next((k for k in ('import_error', 'fail', 'missing_evidence', 'not_evaluated') if n.get(k)), 'pass' if n else 'missing_evidence')
     rec.check('melt', 'flagged' if worst == 'fail' else worst, detail=melt['reason'] or f"wells by status: {n}")
+
+    absent_state = 'import_error' if melt['status'] == 'import_error' else 'missing_evidence'
+    ptm = (cfg.get('melt') or {}).get('product_tm')
     for name, ws in ctrl.items():
         c = wells[wells.well.isin(ws) & wells.Ct.notna()]
-        rec.check('control_without_product', 'flagged' if (c.melt_status == 'pass').any()
-                  else 'pass' if (c.melt_status == 'fail').all() else 'missing_evidence', sample=name)
+        if melt['status'] != 'ok':
+            c_state = absent_state
+        elif ptm is None:
+            c_state = 'not_evaluated'
+        elif c['_has_product_tm'].any():
+            c_state = 'flagged'
+        elif (c.melt_status == 'fail').all():
+            c_state = 'pass'
+        else:
+            c_state = absent_state
+        rec.check('control_without_product', c_state, sample=name)
     if 'no_template_control' in rec.controls['missing']:
         rec.check('control_without_product', 'missing_evidence', detail='no no-template control in the layout')
 
     rec.metric('standard_efficiency', fit['efficiency'] * 100, '%')
     rec.metric('standard_r2', fit['r2'], '1')
-    for name, (d, tab, r) in sb.items():
-        outside = sum(bool(in_range(ct, fit)) for ct in d.Ct[d.bead])
+    for name, (d_sb, tab, r) in sb.items():
+        outside = sum(bool(in_range(ct, fit)) for ct in d_sb.Ct[d_sb.bead])
         rec.check('standard_range', 'flagged' if outside else 'pass', sample=name)
+        missing_beads = (
+            ['bead wells below threshold'] if r['bead_wells'] == 0 or r['per_bead_median'] is None
+            else ['bead wells inside the standard range'] if outside
+            else ()
+        )
         rec.metric('copies_per_bead_median', r['per_bead_median'], '{copies}', sample=name, denominator=r['bead_wells'],
-                   missing=['bead wells inside the standard range'] if outside else ())
+                   missing=missing_beads)
         rec.metric('beads_per_well_lambda', r['lambda_fitted'], '1', sample=name, denominator=r['wells'],
-                   missing=() if (d.beads_est == 0).any() else ['at least one empty well'])
+                   missing=() if (d_sb.beads_est == 0).any() else ['at least one empty well'])
     if bk is not None:
         for name, dd in bk.groupby('sample', sort=False):
             ops = [in_range(ct, fit) for ct in dd.Ct]
@@ -387,6 +479,11 @@ def record(rec, cfg, wells, fit, sb, bk, melt):
     return dict(status=worst, reason=melt['reason'], wells=n)
 
 
+def _public_df(df):
+    drop_cols = [c for c in df.columns if str(c).startswith('_')]
+    return df.drop(columns=drop_cols) if drop_cols else df
+
+
 # ------------------------------------------------------------------ main
 def run(cfg_path, export=None, outdir=None, make_plots=True):
     cfg = read_config(cfg_path)
@@ -401,23 +498,26 @@ def run(cfg_path, export=None, outdir=None, make_plots=True):
     q = lambda ct: 10 ** ((np.asarray(ct, float) - fit['intercept']) / fit['slope'])
     wells['copies'] = q(wells.Ct)
     mc = cfg.get('melt') or {}
-    wells['melt_status'] = melt_status(wells, melt, mc)
+    m_stat, has_prod = melt_status(wells, melt, mc)
+    wells['melt_status'] = m_stat
+    wells['_has_product_tm'] = has_prod
     if mc.get('product_tm') is not None:        # blank, not False, where there is no Tm to judge
         wells['melt_ok'] = wells.melt_status.map({'pass': True, 'fail': False})
-    s.to_csv(os.path.join(outdir, 'standards.csv'), index=False)
+    osi_run.write_safe_df_csv(_public_df(s), os.path.join(outdir, 'standards.csv'))
     summary = dict(export=os.path.basename(export), standard_curve=fit, single_bead={}, controls={})
     sb = {}
     unit = None
     for g in cfg.get('single_bead') or []:
         d, tab, res = single_bead(wells, g, q, unit=unit if g.get('unit_from_first', True) else None)
-        unit = unit or res['unit_copies']
+        if unit is None and res['unit_copies'] is not None:
+            unit = res['unit_copies']
         sb[g['name']] = (d, tab, res); summary['single_bead'][g['name']] = res
-        d.to_csv(os.path.join(outdir, f"single_bead_{g['name']}.csv"), index=False)
-        tab.to_csv(os.path.join(outdir, f"poisson_{g['name']}.csv"), index=False)
+        osi_run.write_safe_df_csv(_public_df(d), os.path.join(outdir, f"single_bead_{g['name']}.csv"))
+        osi_run.write_safe_df_csv(tab, os.path.join(outdir, f"poisson_{g['name']}.csv"))
     bk = None
     if cfg.get('bulk'):
         bk = bulk(wells, cfg['bulk'], q)
-        bk.to_csv(os.path.join(outdir, 'bulk.csv'), index=False)
+        osi_run.write_safe_df_csv(bk, os.path.join(outdir, 'bulk.csv'))
         agg = bk.groupby('sample').per_bead.agg(['mean', 'min', 'max', 'count'])
         summary['bulk'] = {k: {c: float(v) for c, v in r.items()} for k, r in agg.iterrows()}
         dd = bk.groupby(['sample', 'dilution']).Ct.mean().unstack()
@@ -430,12 +530,16 @@ def run(cfg_path, export=None, outdir=None, make_plots=True):
                 rec.check('bulk_dilution', 'pass' if gap <= 0.5 else 'flagged' if gap == gap else 'missing_evidence', sample=k)
     for cg in cfg.get('controls', []):
         d = wells[wells.well.isin(expand_wells(cg['wells']))]
-        summary['controls'][cg['name']] = dict(n=int(len(d)), min_ct=float(d.Ct.min()) if d.Ct.notna().any() else None,
-                                               tm=[float(x) for x in d.Tm.dropna()])
-    wells.to_csv(os.path.join(outdir, 'wells.csv'), index=False)
+        all_tms = [float(x) for tms in d['_tms'] for x in tms]
+        summary['controls'][cg['name']] = dict(
+            n=int(len(d)),
+            min_ct=float(d.Ct.min()) if d.Ct.notna().any() else None,
+            tm=all_tms,
+        )
+    osi_run.write_safe_df_csv(_public_df(wells), os.path.join(outdir, 'wells.csv'))
     summary['melt'] = record(rec, cfg, wells, fit, sb, bk, melt)
     if make_plots:
-        plots(cfg, wells, s, fit, sb, bk, outdir, try_sheet(export, 'Amplification Data'), try_sheet(export, 'Melt Curve Raw Data'))
+        plots(cfg, wells, _public_df(s), fit, sb, bk, outdir, try_sheet(export, 'Amplification Data'), try_sheet(export, 'Melt Curve Raw Data'))
     rec.write(summary)
     return summary
 
@@ -449,8 +553,9 @@ def main():
     print(f"standard curve: slope {f['slope']:.3f}  intercept {f['intercept']:.2f}  R2 {f['r2']:.4f}  efficiency {f['efficiency']*100:.1f}%")
     print(f"melt: {s['melt']['status']}" + (f" ({s['melt']['reason']})" if s['melt']['reason'] else ''))
     for k, r in s['single_bead'].items():
+        med_str = f"{r['per_bead_median']:.3g}" if r['per_bead_median'] is not None else 'refused'
         print(f"{k}: threshold Ct {r['threshold']:.2f}, bead wells {r['bead_wells']}/{r['wells']}, "
-              f"background {r['background_copies']:.3g}, per bead median {r['per_bead_median']:.3g}, lambda {r['lambda_fitted']:.2f}")
+              f"background {r['background_copies']:.3g}, per bead median {med_str}, lambda {r['lambda_fitted']:.2f}")
     for k, r in s.get('bulk', {}).items():
         print(f"bulk {k}: per bead mean {r['mean']:.3g} (range {r['min']:.3g}-{r['max']:.3g})")
 

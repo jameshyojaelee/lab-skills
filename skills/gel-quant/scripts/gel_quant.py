@@ -17,7 +17,7 @@ Method (see ../references/method.md for the reasoning):
      Bound direction: clipped band in numerator -> value is a lower bound ('>='),
      clipped band only in denominator -> upper bound ('<='), both -> unreliable ('~').
 """
-import argparse, csv, json, os, re, sys
+import argparse, json, math, os, re, sys
 import numpy as np
 import yaml
 from PIL import Image
@@ -29,59 +29,146 @@ from scipy.signal import find_peaks
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), '..', '..', '..', '_shared'))
 import labstyle
 import osi_run
+from osi_run import SkillError, number
+
+SCN_NUM_RE = rb'([+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?)'
 
 
 # ---------------------------------------------------------------- image IO
 def read_scn(path):
     """Bio-Rad Image Lab .scn: MIME-like container, ImageData block is little-endian uint16."""
-    raw = open(path, 'rb').read()
+    with open(path, 'rb') as fh:
+        raw = fh.read()
     i = raw.find(b'Content-Description: ImageData')
-    j = raw.find(b'\r\n\r\n', i) + 4
-    if j < 4:
-        j = raw.find(b'\n\n', i) + 2
-    n = int(re.search(rb'Content-Length: (\d+)', raw[raw.rfind(b'Content-Type', 0, i):i]).group(1))
-    w = int(re.search(rb'<size_pix width="(\d+)"', raw).group(1))
-    h = int(re.search(rb'<size_pix width="\d+" height="(\d+)"', raw).group(1))
-    mx = int(re.search(rb'<scanner max_value="(\d+)"', raw).group(1))
+    if i < 0:
+        raise SkillError('INVALID_ARGUMENT', f'malformed .scn file (missing ImageData block): {os.path.basename(path)}')
+    j_crlf = raw.find(b'\r\n\r\n', i)
+    j_lf = raw.find(b'\n\n', i)
+    j = (j_crlf + 4) if j_crlf >= 0 else ((j_lf + 2) if j_lf >= 0 else -1)
+    ct_start = max(0, raw.rfind(b'Content-Type', 0, i))
+    m_len = re.search(rb'Content-Length:\s*(\d+)', raw[ct_start:i])
+    m_px = re.search(rb'<size_pix\s+width="(\d+)"\s+height="(\d+)"', raw)
+    m_mx = re.search(rb'<scanner\s+max_value="(\d+)"', raw)
+    if j < 0 or not m_len or not m_px or not m_mx:
+        raise SkillError('INVALID_ARGUMENT', f'malformed .scn header metadata: {os.path.basename(path)}')
+    n = int(m_len.group(1))
+    w, h = int(m_px.group(1)), int(m_px.group(2))
+    mx = int(m_mx.group(1))
+    if w <= 0 or h <= 0 or mx <= 0 or n != 2 * w * h or len(raw) < j + n:
+        raise SkillError('INVALID_ARGUMENT', f'malformed .scn image dimensions or payload size: {os.path.basename(path)}')
     img = np.frombuffer(raw[j:j + n], dtype='<u2').reshape(h, w).astype(float)
-    return img, float(mx)
+    return img, float(mx), True
 
 
-def load_image(path):
-    """Returns (2D float array, saturation value)."""
+def load_image(path, cfg=None):
+    """Returns (2D float array, default_saturation, saturation_known)."""
+    cfg = cfg or {}
     if path.lower().endswith('.scn'):
         return read_scn(path)
-    im = Image.open(path)
-    a = np.array(im)
+    with Image.open(path) as im:
+        tiff_max_sample = None
+        tag_v2 = getattr(im, 'tag_v2', None)
+        if tag_v2 is not None and 281 in tag_v2:
+            val_281 = tag_v2[281]
+            if isinstance(val_281, (tuple, list)):
+                val_281 = val_281[0] if val_281 else None
+            if isinstance(val_281, (int, float)) and val_281 > 0:
+                tiff_max_sample = float(val_281)
+        a = np.array(im)
+
+    orig_dtype = a.dtype
     if a.ndim == 3:
-        a = a[..., 0]
-    if a.dtype == np.uint8:
+        if a.shape[2] == 1:
+            a = a[..., 0]
+        elif a.shape[2] in (3, 4):
+            rgb = a[..., :3]
+            ch = cfg.get('channel')
+            if ch is not None:
+                ch_norm = str(ch).strip().lower()
+                if ch_norm in ('red', 'r', '0'):
+                    a = rgb[..., 0]
+                elif ch_norm in ('green', 'g', '1'):
+                    a = rgb[..., 1]
+                elif ch_norm in ('blue', 'b', '2'):
+                    a = rgb[..., 2]
+                elif ch_norm == 'max':
+                    a = np.max(rgb, axis=2)
+                elif ch_norm in ('mean', 'gray', 'grey', 'luminance'):
+                    a = (0.299 * rgb[..., 0] + 0.587 * rgb[..., 1] + 0.114 * rgb[..., 2])
+                else:
+                    raise SkillError('INVALID_ARGUMENT', f'unsupported gel channel {ch!r}; expected red, green, blue, max, or luminance')
+            elif np.array_equal(rgb[..., 0], rgb[..., 1]) and np.array_equal(rgb[..., 0], rgb[..., 2]):
+                a = rgb[..., 0]
+            else:
+                raise SkillError(
+                    'INVALID_ARGUMENT',
+                    'multi-channel RGB gel image has unequal R/G/B channels; specify channel (red, green, blue, max, or luminance) in config',
+                )
+        else:
+            raise SkillError('INVALID_ARGUMENT', f'unsupported image shape {a.shape}')
+    elif a.ndim != 2:
+        raise SkillError('INVALID_ARGUMENT', f'expected 2D gel image, got shape {a.shape}')
+
+    if cfg.get('bit_depth') is not None:
+        bd = float(number(cfg['bit_depth'], 'bit_depth'))
+        if int(bd) != bd or not (1 <= int(bd) <= 32):
+            raise SkillError('INVALID_ARGUMENT', f'bit_depth: expected integer in 1..32, got {cfg["bit_depth"]!r}')
+        bd_i = int(bd)
+        sat = 254.0 if bd_i == 8 else float((1 << bd_i) - 1)
+        sat_known = True
+    elif orig_dtype == np.uint8:
         sat = 254.0  # Image Lab 8-bit exports clip at 254; 255 is used for annotation pixels
-    elif a.dtype == np.uint16:
-        sat = float(a.max()) if a.max() >= 65535 else 65535.0
+        sat_known = True
+    elif orig_dtype == np.uint16:
+        if tiff_max_sample is not None:
+            sat = tiff_max_sample
+        else:
+            sat = float(a.max()) if a.max() >= 65535 else 65535.0
+        sat_known = True
     else:
-        sat = float(np.nanmax(a))
-    return a.astype(float), sat
+        # Never default floating-point images to nanmax(a), which falsely clips the brightest band!
+        sat = float('inf')
+        sat_known = False
+    return a.astype(float), sat, sat_known
 
 
-def image_scale(path, um_per_px=None):
-    """Calibration of the source pixels. um_per_px from the config is the user's word; a Bio-Rad .scn states
-    its size in mm. TIFF resolution tags are print settings on most gel exports, so they are not used."""
+def image_scale(path, um_per_px=None, px_per_um=None):
+    """Calibration of the source pixels. um_per_px / px_per_um from the config is user/adapter scale;
+    a Bio-Rad .scn states its size in mm. TIFF print-DPI tags are ignored."""
     found = None
     if path.lower().endswith('.scn'):
-        raw = open(path, 'rb').read()
-        px = re.search(rb'<size_pix width="(\d+)" height="(\d+)"', raw)
-        mm = re.search(rb'<size_mm width="([\d.]+)" height="([\d.]+)" known="true"', raw)
+        with open(path, 'rb') as fh:
+            raw = fh.read()
+        px = re.search(rb'<size_pix\s+width="(\d+)"\s+height="(\d+)"', raw)
+        mm = re.search(rb'<size_mm\s+width="' + SCN_NUM_RE + rb'"\s+height="' + SCN_NUM_RE + rb'"\s+known="true"', raw)
         if px and mm:
-            w, h = (1000 * float(m) / int(p) for m, p in zip(mm.groups(), px.groups()))
-            if w > 0 and abs(w - h) <= 0.01 * w:
-                found = w
-    if um_per_px is not None:
-        given = osi_run.number(um_per_px, 'um_per_px')
-        if found and abs(given - found) > 0.01 * found:
-            raise osi_run.SkillError('CALIBRATION_REFUSED', f'um_per_px {given:g} in the config disagrees with '
-                                     f'{found:.4g} in the .scn file; correct one of them')
-        return dict(status='measured', umPerPx=given, source='user_confirmed', originalUnit='um_per_px')
+            pw, ph = int(px.group(1)), int(px.group(2))
+            mw, mh = float(mm.group(1)), float(mm.group(2))
+            if pw > 0 and ph > 0 and math.isfinite(mw) and math.isfinite(mh) and mw > 0 and mh > 0:
+                w, h = 1000.0 * mw / pw, 1000.0 * mh / ph
+                if w > 0 and abs(w - h) <= 0.01 * w:
+                    found = w
+
+    given_um = float(number(um_per_px, 'um_per_px')) if um_per_px is not None else None
+    given_px = float(number(px_per_um, 'px_per_um')) if px_per_um is not None else None
+    if given_um is not None and given_px is not None:
+        conv = 1.0 / given_px
+        if abs(given_um - conv) / max(given_um, conv) > 0.01:
+            raise SkillError('CALIBRATION_CONFLICT', f'um_per_px {given_um:g} conflicts with px_per_um {given_px:g} (1/px_per_um={conv:.4g})')
+
+    if given_um is not None:
+        if found and abs(given_um - found) > 0.01 * found:
+            raise SkillError('CALIBRATION_REFUSED', f'um_per_px {given_um:g} in the config disagrees with '
+                             f'{found:.4g} in the .scn file; correct one of them')
+        return dict(status='measured', umPerPx=given_um, source='user_confirmed', originalUnit='um_per_px')
+
+    if given_px is not None:
+        conv = 1.0 / given_px
+        if found and abs(conv - found) > 0.01 * found:
+            raise SkillError('CALIBRATION_REFUSED', f'px_per_um {given_px:g} ({conv:.4g} um/px) disagrees with '
+                             f'{found:.4g} in the .scn file; correct one of them')
+        return dict(status='measured', umPerPx=conv, source='adapter_converted', originalUnit='px_per_um')
+
     if found:
         return dict(status='measured', umPerPx=found, source='adapter_converted')
     return dict(status='refused', umPerPx=None, source='missing',
@@ -98,7 +185,12 @@ def gsum(y, *p):
 
 def size_to_y(nt, cal):
     """Log-linear size calibration y = a + b*log10(nt) from >=2 (nt, y) points."""
-    pts = np.array(cal, float)
+    if not isinstance(cal, list) or len(cal) < 2:
+        raise SkillError('INVALID_ARGUMENT', 'calibration must list at least 2 [length, y] points')
+    pts = np.array(
+        [[float(number(pt[0], 'calibration.length')), float(number(pt[1], 'calibration.y', positive=False))] for pt in cal],
+        dtype=float,
+    )
     b, a = np.polyfit(np.log10(pts[:, 0]), pts[:, 1], 1)
     return a + b * np.log10(nt)
 
@@ -108,7 +200,7 @@ def detect_lanes(a, rows, n, min_dist):
     col = uniform_filter1d(col, 5)
     pk, pr = find_peaks(col, distance=min_dist, prominence=1)
     if len(pk) < n:
-        sys.exit(f'lane detection found {len(pk)} lanes, config lists {n}; give x positions')
+        raise SkillError('INVALID_ARGUMENT', f'lane detection found {len(pk)} lanes, config lists {n}; give x positions')
     top = pk[np.argsort(pr['prominences'])[::-1][:n]]
     return sorted(int(x) for x in top)
 
@@ -117,49 +209,101 @@ class Gel:
     def __init__(self, cfg, image=None):
         self.cfg = cfg
         self.path = image or cfg['image']
-        self.a, sat = load_image(self.path)
-        self.sat = float(cfg.get('saturation', sat))
-        p = cfg.get('profile', {})
-        self.y0, self.y1 = p.get('rows', [0, self.a.shape[0]])
-        self.hw = p.get('halfwidth', 4)
-        self.bgw = p.get('background_window', 41)
-        self.lanes = cfg['lanes']
+        self.a, sat, sat_known = load_image(self.path, cfg)
+        if cfg.get('saturation') is not None:
+            self.sat = float(number(cfg['saturation'], 'saturation'))
+            self.sat_known = True
+        else:
+            self.sat = sat
+            self.sat_known = sat_known
+
+        p = cfg.get('profile') or {}
+        raw_rows = p.get('rows', [0, self.a.shape[0]])
+        if not isinstance(raw_rows, (list, tuple)) or len(raw_rows) != 2:
+            raise SkillError('INVALID_ARGUMENT', 'profile.rows must be [y0, y1]')
+        self.y0 = int(number(raw_rows[0], 'profile.rows[0]', positive=False))
+        self.y1 = int(number(raw_rows[1], 'profile.rows[1]'))
+        if self.y0 < 0 or self.y1 > self.a.shape[0] or self.y0 >= self.y1:
+            raise SkillError('INVALID_ARGUMENT', f'profile.rows [{self.y0}, {self.y1}] out of image height {self.a.shape[0]}')
+        self.hw = int(number(p.get('halfwidth', 4), 'profile.halfwidth', positive=False))
+        if self.hw < 0:
+            raise SkillError('INVALID_ARGUMENT', 'profile.halfwidth must be >= 0')
+        self.bgw = int(number(p.get('background_window', 41), 'profile.background_window'))
+        min_spacing = float(number(p.get('min_lane_spacing', 15), 'profile.min_lane_spacing'))
+
+        self.lanes = [dict(L) for L in cfg['lanes']]
         if any('x' not in L for L in self.lanes):
-            xs = detect_lanes(self.a, [self.y0, self.y1], len(self.lanes), p.get('min_lane_spacing', 15))
+            xs = detect_lanes(self.a, [self.y0, self.y1], len(self.lanes), min_spacing)
             for L, x in zip(self.lanes, xs):
                 L.setdefault('x', x)
+        for L in self.lanes:
+            lx = float(number(L['x'], f"lanes.{L['name']}.x", positive=False))
+            if lx < 0 or int(round(lx)) >= self.a.shape[1]:
+                raise SkillError('INVALID_ARGUMENT', f"lanes.{L['name']}.x ({lx}) outside image width {self.a.shape[1]}")
+            L['x'] = int(round(lx))
+            if L.get('bead_ul') is not None:
+                L['bead_ul'] = float(number(L['bead_ul'], f"lanes.{L['name']}.bead_ul"))
+            if L.get('standard_pmol') is not None:
+                L['standard_pmol'] = float(number(L['standard_pmol'], f"lanes.{L['name']}.standard_pmol"))
+
         # band table
         cal = cfg.get('calibration')
         self.bands = []
         for b in cfg['bands']:
             b = dict(b)
-            if 'y' not in b:
-                if not cal:
-                    sys.exit(f"band {b['id']} has no y and no calibration")
+            if b.get('length') is not None:
+                b['length'] = float(number(b['length'], f"bands.{b['id']}.length"))
+            if 'y' in b and b['y'] is not None:
+                b['y'] = float(number(b['y'], f"bands.{b['id']}.y", positive=False))
+            else:
+                if not cal or b.get('length') is None:
+                    raise SkillError('INVALID_ARGUMENT', f"band {b['id']} has no y and no calibration")
                 b['y'] = float(size_to_y(b['length'], cal))
             self.bands.append(b)
         self.blen = {b['id']: b.get('length') for b in self.bands}
+        self.anchor_flagged = set()
+
+    def _col_slice(self, x):
+        x0 = max(0, x - self.hw)
+        x1 = min(self.a.shape[1], x + self.hw + 1)
+        if x1 <= x0:
+            raise SkillError('INVALID_ARGUMENT', f'lane x={x} yields empty column window')
+        return slice(x0, x1)
 
     def profile(self, x):
-        p = np.median(self.a[self.y0:self.y1, x - self.hw:x + self.hw + 1], axis=1)
+        p = np.median(self.a[self.y0:self.y1, self._col_slice(x)], axis=1)
         bg = uniform_filter1d(minimum_filter1d(p, self.bgw), self.bgw)
         return p - bg
 
     def lane_shift(self, L, d, yy):
-        an = dict(self.cfg.get('anchor', {}))
-        an.update(L.get('anchor', {}))
+        an = dict(self.cfg.get('anchor') or {})
+        an.update(L.get('anchor') or {})
         if not an:
             return 0.0
-        w = (yy >= an['lo']) & (yy <= an['hi'])
+        lo = float(number(an['lo'], 'anchor.lo', positive=False))
+        hi = float(number(an['hi'], 'anchor.hi', positive=False))
+        ref = float(number(an['ref'], 'anchor.ref', positive=False))
+        w = (yy >= lo) & (yy <= hi)
+        if not w.any():
+            raise SkillError('INVALID_ARGUMENT', f"anchor window [{lo}, {hi}] falls outside profile rows [{self.y0}, {self.y1}]")
         if an.get('mode', 'max') == 'centroid':
             dd = d[w].clip(0)
-            return float((dd * yy[w]).sum() / dd.sum() - an['ref'])
-        return float(yy[w][np.argmax(d[w])] - an['ref'])
+            s_dd = float(dd.sum())
+            if not math.isfinite(s_dd) or s_dd <= 0:
+                self.anchor_flagged.add(L['name'])
+                return 0.0
+            return float((dd * yy[w]).sum() / s_dd - ref)
+        return float(yy[w][np.argmax(d[w])] - ref)
 
     def fit(self):
-        f = self.cfg.get('fit', {})
-        tol, s0, smin, smax = f.get('centre_tolerance', 2), f.get('sigma_init', 2.5), f.get('sigma_min', 1.5), f.get('sigma_max', 4.5)
-        r0, r1 = f.get('range', [self.y0, self.y1])
+        f = self.cfg.get('fit') or {}
+        tol = float(number(f.get('centre_tolerance', 2), 'fit.centre_tolerance'))
+        s0 = float(number(f.get('sigma_init', 2.5), 'fit.sigma_init'))
+        smin = float(number(f.get('sigma_min', 1.5), 'fit.sigma_min'))
+        smax = float(number(f.get('sigma_max', 4.5), 'fit.sigma_max'))
+        raw_range = f.get('range', [self.y0, self.y1])
+        r0 = float(number(raw_range[0], 'fit.range[0]', positive=False))
+        r1 = float(number(raw_range[1], 'fit.range[1]', positive=False))
         yy = np.arange(self.y0, self.y1).astype(float)
         out = {}
         for L in self.lanes:
@@ -174,14 +318,18 @@ class Gel:
                 i = int(np.clip(round(c) - self.y0, 0, len(d) - 1))
                 p0 += [max(d[i], 0.5), c, s0]; lo += [0, c - tol, smin]; hi += [np.inf, c + tol, smax]
             m = (yy >= r0 + s) & (yy <= r1 + s)
+            if m.sum() < len(p0):
+                raise SkillError('INVALID_ARGUMENT', f"lane {L['name']}: fit range [{r0}, {r1}] has too few rows")
             p, _ = curve_fit(gsum, yy[m], d[m], p0=p0, bounds=(lo, hi), maxfev=50000)
-            raw = self.a[self.y0:self.y1, x - self.hw:x + self.hw + 1]
+            raw = self.a[self.y0:self.y1, self._col_slice(x)]
             res = {}
             for j, b in enumerate(self.bands):
                 c = p[3 * j + 1]
                 k = int(round(c)) - self.y0
+                win = raw[max(k - 2, 0):max(0, k + 3)]
+                clipped_px = int((win >= self.sat).sum()) if (self.sat_known and win.size) else 0
                 res[b['id']] = dict(area=float(p[3 * j] * p[3 * j + 2] * np.sqrt(2 * np.pi)), y=float(c),
-                                    sigma=float(p[3 * j + 2]), clip=int((raw[max(k - 2, 0):k + 3] >= self.sat).sum()))
+                                    sigma=float(p[3 * j + 2]), clip=clipped_px)
             res['_shift'] = s
             res['_rms'] = float(np.sqrt(np.mean((d[m] - gsum(yy[m], *p)) ** 2)))
             out[L['name']] = res
@@ -189,9 +337,9 @@ class Gel:
         return out
 
     def molar(self, lane, bid):
-        L = self.blen[bid]
+        L = self.blen.get(bid)
         if not L:
-            sys.exit(f'band {bid} has no length; cannot convert to molar')
+            raise SkillError('INVALID_ARGUMENT', f'band {bid} has no length; cannot convert to molar')
         return self.fits[lane][bid]['area'] / L
 
     def metrics(self):
@@ -202,12 +350,12 @@ class Gel:
                 n = L['name']
                 if n not in self.fits or (tags and not tags & set(L.get('tags', []))):
                     continue
-                num = sum(self.molar(n, b) for b in mt['numerator'])
-                den = sum(self.molar(n, b) for b in mt['denominator'])
+                num_val = sum(self.molar(n, b) for b in mt['numerator'])
+                den_val = sum(self.molar(n, b) for b in mt['denominator'])
                 cn = [b for b in mt['numerator'] if self.fits[n][b]['clip']]
                 cd = [b for b in mt['denominator'] if self.fits[n][b]['clip'] and b not in mt['numerator']]
                 bound = '~' if cn and cd else '>=' if cn else '<=' if cd else ''
-                rows.append(dict(lane=n, metric=mt['name'], value=num / den if den > 0 else float('nan'),
+                rows.append(dict(lane=n, metric=mt['name'], value=num_val / den_val if den_val > 0 else float('nan'),
                                  bound=bound, clipped=';'.join(cn + cd)))
         self.metric_rows = rows
         return rows
@@ -228,9 +376,14 @@ class Gel:
                 rows.append(dict(lane=n, band=b, per_unit=self.molar(n, b) / L['bead_ul'], clip=self.fits[n][b]['clip']))
         ref = am.get('reference')
         if ref:
-            r = [x['per_unit'] for x in rows if x['lane'] == ref['lane'] and x['band'] == ref['band']][0]
+            matches = [x['per_unit'] for x in rows if x['lane'] == ref['lane'] and x['band'] == ref['band']]
+            if not matches:
+                raise SkillError('INVALID_ARGUMENT', f"amounts.reference {ref['lane']}/{ref['band']} not found in fitted amount lanes")
+            r_val = matches[0]
+            if not math.isfinite(r_val) or r_val <= 0:
+                raise SkillError('INVALID_ARGUMENT', f"amounts.reference {ref['lane']}/{ref['band']} has non-positive signal")
             for x in rows:
-                x['relative'] = x['per_unit'] / r
+                x['relative'] = x['per_unit'] / r_val
         self.amount_rows = rows
         return rows
 
@@ -242,19 +395,21 @@ class Gel:
         pts = []
         for L in st:
             b = L['standard_band']
-            pts.append(dict(lane=L['name'], pmol=L['standard_pmol'], area=self.fits[L['name']][b]['area'],
+            if b not in self.fits[L['name']]:
+                raise SkillError('INVALID_ARGUMENT', f"standard_band {b!r} not found in lane {L['name']!r}")
+            pmol = float(number(L.get('standard_pmol'), f"lanes.{L['name']}.standard_pmol"))
+            pts.append(dict(lane=L['name'], pmol=pmol, area=self.fits[L['name']][b]['area'],
                             clip=self.fits[L['name']][b]['clip']))
         usable = [p for p in pts if not p['clip']]
         out = dict(points=pts, usable=len(usable))
-        if len(usable) >= 2:
+        if len(usable) >= 2 and len({p['pmol'] for p in usable}) >= 2:
             k, c = np.polyfit([p['pmol'] for p in usable], [p['area'] for p in usable], 1)
             out.update(area_per_pmol=float(k), intercept=float(c))
-        elif len(usable) == 1:
+        elif len(usable) >= 1:
             out.update(area_per_pmol=usable[0]['area'] / usable[0]['pmol'], intercept=0.0,
                        note='one unclipped standard: line through the origin; add more standards')
         elif pts:
             # saturated standards only give an upper bound for unclipped sample bands
-            # each clipped standard underestimates area/pmol; the largest ratio is the tightest lower bound
             k = max(p['area'] / p['pmol'] for p in pts)
             out['area_per_pmol_lower_bound'] = k
             out['note'] = ('standards clipped: true area/pmol >= this value, so sample pmol = area / this value '
@@ -279,20 +434,21 @@ def plot_gel(g, stem):
     x0, x1, y0, y1 = pc['crop']
     fig, ax = labstyle.figure('image', size=pc.get('size'))
     sub = g.a[y0:y1, x0:x1]
-    vmax = pc.get('vmax', np.percentile(sub, 99.5))
+    vmax = pc.get('vmax', np.percentile(sub, 99.5)) or 1.0
     ax.imshow(np.clip(sub / vmax, 0, 1) ** pc.get('gamma', 0.7), cmap='gray', aspect='auto', extent=[x0, x1, y1, y0])
     for L in g.lanes:
         ax.text(L['x'], y0 - 3, L.get('label', L['name']), ha='center', va='bottom', fontsize=7)
     for grp in pc.get('groups', []):
         xs = [L['x'] for L in g.lanes if L['name'] in grp['lanes']]
-        yy = y0 - 0.09 * (y1 - y0)
-        ax.plot([min(xs) - 4, max(xs) + 4], [yy, yy], color=labstyle.INK, lw=0.6, clip_on=False)
-        ax.text(np.mean([min(xs), max(xs)]), yy - 1, grp['label'], ha='center', va='bottom', fontsize=7)
+        if xs:
+            yy = y0 - 0.09 * (y1 - y0)
+            ax.plot([min(xs) - 4, max(xs) + 4], [yy, yy], color=labstyle.INK, lw=0.6, clip_on=False)
+            ax.text(np.mean([min(xs), max(xs)]), yy - 1, grp['label'], ha='center', va='bottom', fontsize=7)
     for an in pc.get('annotate', []):
         ax.annotate(an['text'], (x1, an['y']), (x1 + 0.03 * (x1 - x0), an['y']), fontsize=7, va='center',
                     annotation_clip=False, arrowprops=dict(arrowstyle='-', lw=0.5, color=labstyle.MUTED))
     ax.set_xticks([]); ax.set_yticks([]); [sp.set_visible(False) for sp in ax.spines.values()]
-    labstyle.save(fig, stem, caption=pc.get('caption'))
+    labstyle.save(fig, stem, caption=pc.get('caption') or 'Annotated gel crop with lane labels and expected band sizes.')
     # source pixels per PNG pixel (300 dpi); x and y differ because the crop is stretched to the figure
     box, (w, h) = ax.get_position(), fig.get_size_inches()
     return (x1 - x0) / (box.width * w * 300), (y1 - y0) / (box.height * h * 300)
@@ -322,7 +478,7 @@ def plot_metrics(g, stem):
     ax.set_ylabel(pc.get('ylabel', 'Efficiency (%)'))
     if len(mets) > 1:
         ax.legend(loc='upper left', bbox_to_anchor=(0, 1.12), ncol=len(mets))
-    labstyle.save(fig, stem, caption=pc.get('caption'))
+    labstyle.save(fig, stem, caption=pc.get('caption') or 'Molar band-ratio metrics per lane from Gaussian band integration.')
 
 
 def plot_amounts(g, stem):
@@ -341,23 +497,22 @@ def plot_amounts(g, stem):
                lw=0.6, label=s_['label'])
         bottom += v
     clip = [any(val[(n, s_['band'])]['clip'] for s_ in pc['stack']) for n in lanes]
-    ax.set_ylim(0, bottom.max() * 1.15)
+    ymax = bottom.max() * 1.15 if bottom.max() > 0 else 1.0
+    ax.set_ylim(0, ymax)
     for x, b, c in zip(xs, bottom, clip):
-        ax.text(x, b + bottom.max() * 0.01, ('≥' if c else '') + f'{b:.1f}', ha='center', va='bottom', fontsize=7)
+        ax.text(x, b + ymax * 0.01, ('≥' if c else '') + f'{b:.1f}', ha='center', va='bottom', fontsize=7)
     groups = [(lab['text'], [xs[lanes.index(n)] for n in lab['lanes']]) for lab in pc.get('group_labels', [])]
     labstyle.group_axis(ax, xs, [pc.get('tick_labels', {}).get(n, n) for n in lanes], groups)
     ax.set_ylabel(pc.get('ylabel', 'Relative amount'))
     ax.legend(loc='upper left')
-    labstyle.save(fig, stem, caption=pc.get('caption'))
+    labstyle.save(fig, stem, caption=pc.get('caption') or 'Stacked molar amounts per lane normalized by loaded sample volume.')
 
 
 # ---------------------------------------------------------------- main
 def write_csv(path, rows):
     if not rows:
         return
-    with open(path, 'w', newline='') as fh:
-        w = csv.DictWriter(fh, fieldnames=list(rows[0].keys()))
-        w.writeheader(); w.writerows(rows)
+    osi_run.write_safe_csv(path, rows, fieldnames=list(rows[0].keys()))
 
 
 def record(run, g, st, bf):
@@ -372,7 +527,12 @@ def record(run, g, st, bf):
         run.control(kind, False)
     clipped = {r['lane'] for r in bf if r['clip']}
     for n in g.fits:
-        run.check('band_clipping', 'flagged' if n in clipped else 'pass', sample=n)
+        if not g.sat_known:
+            run.check('band_clipping', 'not_evaluated', sample=n, detail='floating-point image without explicit saturation ceiling')
+        else:
+            run.check('band_clipping', 'flagged' if n in clipped else 'pass', sample=n)
+        if n in g.anchor_flagged:
+            run.check('lane_anchor', 'flagged', sample=n, detail='centroid anchor window had zero signal above background')
     if st:
         run.check('standards_unclipped', 'pass' if st['usable'] >= 2 else 'flagged', detail=st.get('note'))
     else:
@@ -397,29 +557,35 @@ def record(run, g, st, bf):
 
 
 def run(cfg_path, image=None, outdir=None, compare=None, plots=True):
-    cfg = yaml.safe_load(open(cfg_path))
+    with open(cfg_path) as fh:
+        cfg = yaml.safe_load(fh)
     base = os.path.dirname(os.path.abspath(cfg_path))
     img = image or os.path.join(base, cfg['image'])
     outdir = outdir or os.path.join(base, cfg.get('outdir', 'gel_quant_out'))
     rec = osi_run.Run('gel_quant', outdir, cfg)
-    rec.calibration = image_scale(img, cfg.get('um_per_px'))
+    rec.calibration = image_scale(img, cfg.get('um_per_px'), cfg.get('px_per_um'))
     os.makedirs(outdir, exist_ok=True)
     rec.input(img)
     g = Gel(cfg, img)
     g.fit(); g.metrics(); g.amounts(); st = g.standards()
     bf = [dict(lane=n, band=b, **v) for n, r in g.fits.items() for b, v in r.items() if not b.startswith('_')]
+    # Compute calibrated pmol BEFORE writing band_fits.csv so pmol is never discarded!
+    if st and st.get('area_per_pmol') is not None and st['area_per_pmol'] > 0:
+        for r in bf:
+            r['pmol'] = (r['area'] - st['intercept']) / st['area_per_pmol']
     write_csv(os.path.join(outdir, 'band_fits.csv'), bf)
     write_csv(os.path.join(outdir, 'metrics.csv'), g.metric_rows)
     write_csv(os.path.join(outdir, 'amounts.csv'), g.amount_rows)
-    if st and 'area_per_pmol' in st:
-        for r in bf:
-            r['pmol'] = (r['area'] - st['intercept']) / st['area_per_pmol']
     summary = dict(image=os.path.basename(img), um_per_px=rec.calibration['umPerPx'],
-                   uncalibrated=rec.calibration['umPerPx'] is None, saturation=g.sat, lanes={L['name']: L['x'] for L in g.lanes},
+                   uncalibrated=rec.calibration['umPerPx'] is None, saturation=g.sat,
+                   saturation_known=g.sat_known,
+                   lanes={L['name']: L['x'] for L in g.lanes},
                    fit_rms={n: r['_rms'] for n, r in g.fits.items()},
                    lane_shift={n: r['_shift'] for n, r in g.fits.items()}, standards=st)
     if compare:
-        g2 = Gel(yaml.safe_load(open(cfg_path)), compare); g2.fit(); g2.metrics()
+        with open(cfg_path) as fh2:
+            g2 = Gel(yaml.safe_load(fh2), compare)
+        g2.fit(); g2.metrics()
         v2 = {(r['lane'], r['metric']): r for r in g2.metric_rows}
         cmp_rows = [dict(lane=r['lane'], metric=r['metric'], value=r['value'], value_compare=v2[(r['lane'], r['metric'])]['value'],
                          clipped=r['clipped'], clipped_compare=v2[(r['lane'], r['metric'])]['clipped']) for r in g.metric_rows]

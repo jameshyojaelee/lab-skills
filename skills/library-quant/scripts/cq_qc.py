@@ -17,6 +17,7 @@ from library_quant import expand, find, norm_well, read_amp, read_cq, read_melt
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / '_shared'))
 import labstyle
 import osi_run
+from osi_run import SkillError
 
 
 def melt_peaks(export_dir):
@@ -109,10 +110,10 @@ def run(config, plots=True):
     ntc_wells = expand(cfg['ntc'])
     assigned = wells + ntc_wells
     if len(assigned) != len(set(assigned)):
-        raise ValueError('Duplicate wells in plate map')
+        raise SkillError('INVALID_ARGUMENT', 'Duplicate wells in plate map')
     missing = set(assigned) - cq.keys()
     if missing:
-        raise ValueError(f'Assigned wells missing from Cq export: {sorted(missing)}')
+        raise SkillError('INVALID_ARGUMENT', f'Assigned wells missing from Cq export: {sorted(missing)}')
     samples = {name: {group: summarize(cq, peaks, expand(block[group])) for group in groups}
                for name, block in cfg['samples'].items()}
     ntc = summarize(cq, peaks, ntc_wells)

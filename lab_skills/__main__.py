@@ -16,5 +16,12 @@ def main():
     runpy.run_path(path, run_name='__main__')
 
 
+def main_batch_qc():
+    path = script_path('batch_qc_summary')
+    sys.argv = [path] + sys.argv[1:]
+    sys.path.insert(0, os.path.dirname(path))
+    runpy.run_path(path, run_name='__main__')
+
+
 if __name__ == '__main__':
     main()

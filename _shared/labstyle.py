@@ -13,9 +13,11 @@ save() writes <stem>.pdf (vector master, editable text) and <stem>.png (preview 
 writes the caption to <stem>.caption.txt, and runs check(). Problems are printed; with
 strict=True (or LABSTYLE_STRICT=1) they raise.
 """
+import io
 import itertools
 import math
 import os
+import secrets
 import textwrap
 
 import matplotlib
@@ -23,6 +25,7 @@ matplotlib.use('Agg')
 import matplotlib.pyplot as plt
 import numpy as np
 from matplotlib import colors as mcolors, font_manager
+from matplotlib.image import AxesImage
 from matplotlib.text import Text
 
 # ---------------------------------------------------------------- palette
@@ -52,6 +55,8 @@ MIN_FONT = 7.0
 MIN_DELTA_E = 12.0           # FIG-004: smallest CIEDE2000 between two colours, protan and deutan
 FONTS = ['Arimo', 'Arial', 'Helvetica', 'Liberation Sans', 'DejaVu Sans']   # same widths except DejaVu
 SYMBOLS = ['STIX Two Math', 'DejaVu Sans']                                  # glyphs the text font lacks
+_ALLOWED_FONTS_LOWER = {f.lower() for f in (FONTS + SYMBOLS)}
+_NEUTRAL_HEX = {mcolors.to_hex(c) for c in (INK, GREY, MUTED, TARGET, RULE, '#ffffff', '#000000')}
 
 
 def _families():
@@ -184,14 +189,128 @@ def cvd_conflicts(colors):
     return out
 
 
+def _extract_rgba(c):
+    if c is None:
+        return None
+    try:
+        arr = mcolors.to_rgba_array(c)
+    except ValueError:
+        return None
+    if len(arr) and arr[0][3] > 0:
+        return arr[0][:3]
+    return None
+
+
 def _legend_colors(legend):
     out = []
     for h in getattr(legend, 'legend_handles', None) or getattr(legend, 'legendHandles', []):
-        c = h.get_color() if hasattr(h, 'get_color') else h.get_facecolor()
-        c = mcolors.to_rgba_array(c)
-        if len(c) and c[0][3] > 0:
-            out.append(c[0][:3])
+        candidates = []
+        if hasattr(h, 'get_color'):
+            candidates.append(h.get_color())
+        if hasattr(h, 'get_markerfacecolor'):
+            candidates.append(h.get_markerfacecolor())
+        if hasattr(h, 'get_facecolor'):
+            candidates.append(h.get_facecolor())
+        if hasattr(h, 'get_markeredgecolor'):
+            candidates.append(h.get_markeredgecolor())
+        if hasattr(h, 'get_edgecolor'):
+            candidates.append(h.get_edgecolor())
+        for cand in candidates:
+            rgb = _extract_rgba(cand)
+            if rgb is not None:
+                out.append(rgb)
+                break
     return out
+
+
+def _direct_series_colors(ax):
+    """Collect categorical artist colours on an axis (excluding neutral ink/grey/white/rules)."""
+    found = []
+    for ln in ax.get_lines():
+        if not ln.get_visible():
+            continue
+        for cand in (ln.get_color(), ln.get_markerfacecolor(), ln.get_markeredgecolor()):
+            rgb = _extract_rgba(cand)
+            if rgb is not None:
+                hx = mcolors.to_hex(rgb)
+                if hx not in _NEUTRAL_HEX:
+                    found.append(hx)
+                break
+    patch_colors = []
+    for p in ax.patches:
+        if not p.get_visible():
+            continue
+        rgb = _extract_rgba(p.get_facecolor())
+        if rgb is not None:
+            hx = mcolors.to_hex(rgb)
+            if hx not in _NEUTRAL_HEX and hx not in patch_colors:
+                patch_colors.append(hx)
+    if len(patch_colors) <= 12:
+        found.extend(patch_colors)
+    for col in ax.collections:
+        if not col.get_visible() or isinstance(col, AxesImage) or getattr(col, 'cmap', None) is not None and col.get_array() is not None:
+            continue
+        fc = col.get_facecolor()
+        if len(fc) == 1 and fc[0][3] > 0:
+            hx = mcolors.to_hex(fc[0][:3])
+            if hx not in _NEUTRAL_HEX:
+                found.append(hx)
+    return list(dict.fromkeys(found))
+
+
+def _data_panel_count(fig):
+    """Count distinct data panels, ignoring colorbars and twin axes sharing a bounding box."""
+    panels = set()
+    for ax in fig.axes:
+        if getattr(ax, '_colorbar', None) is not None or ax.get_label() == '<colorbar>':
+            continue
+        b = ax.get_position().bounds
+        panels.add(tuple(round(v, 2) for v in b))
+    return len(panels)
+
+
+def _check_text_font(t):
+    """Verify text uses an approved font family from FONTS + SYMBOLS (FIG-003)."""
+    fams = [f for f in t.get_fontfamily() if f]
+    generic = {'sans-serif', 'sans'}
+    explicit = [f for f in fams if f.lower() not in generic]
+    if explicit and not any(f.lower() in _ALLOWED_FONTS_LOWER for f in explicit):
+        return f'disallowed font family {explicit[0]!r}; use {", ".join(FONTS)}'
+    try:
+        fp = font_manager.findfont(t.get_fontproperties(), fallback_to_default=True)
+        resolved = font_manager.get_font(fp).family_name
+        if resolved and resolved.lower() not in _ALLOWED_FONTS_LOWER:
+            return f'disallowed resolved font {resolved!r}; use {", ".join(FONTS)}'
+    except Exception:
+        pass
+    return None
+
+
+def _obb_overlap(bb_i, rot_i, fs_i, bb_j, rot_j, fs_j, dpi):
+    """2D Separating-Axis test for oriented text bounding boxes (handles any rotation angle 0..180)."""
+    def obb(bb, deg, fs):
+        cx, cy = 0.5 * (bb.x0 + bb.x1), 0.5 * (bb.y0 + bb.y1)
+        th = math.radians(deg % 180)
+        ux, uy = math.cos(th), math.sin(th)
+        vx, vy = -uy, ux
+        half_h = max(1.0, 0.45 * fs * dpi / 72.0)
+        # Reconstruct half-length from axis-aligned bounding box width/height
+        ca, sa = abs(ux), abs(uy)
+        est_l1 = (bb.width * 0.98 - 2.0 * half_h * sa) / ca if ca > 0.35 else 0.0
+        est_l2 = (bb.height * 0.98 - 2.0 * half_h * ca) / sa if sa > 0.35 else 0.0
+        half_l = max(half_h, 0.5 * max(est_l1, est_l2))
+        return cx, cy, (ux, uy), (vx, vy), half_l, half_h
+
+    cxi, cyi, ui, vi, li, hi = obb(bb_i, rot_i, fs_i)
+    cxj, cyj, uj, vj, lj, hj = obb(bb_j, rot_j, fs_j)
+    dx, dy = cxj - cxi, cyj - cyi
+    for ax_x, ax_y in (ui, vi, uj, vj):
+        dist = abs(dx * ax_x + dy * ax_y)
+        ri_proj = li * abs(ui[0] * ax_x + ui[1] * ax_y) + hi * abs(vi[0] * ax_x + vi[1] * ax_y)
+        rj_proj = lj * abs(uj[0] * ax_x + uj[1] * ax_y) + hj * abs(vj[0] * ax_x + vj[1] * ax_y)
+        if dist >= ri_proj + rj_proj:
+            return False
+    return True
 
 
 # ---------------------------------------------------------------- checks
@@ -222,46 +341,76 @@ def check(fig):
     w, h = fig.get_size_inches()
     if w > MAX_W + 0.01 or h > MAX_H + 0.01:
         issues.append(f'figure is {w:.1f} x {h:.1f} in; max {MAX_W} x {MAX_H}')
+    if plt.rcParams.get('pdf.fonttype') != 42:
+        issues.append(f"pdf.fonttype is {plt.rcParams.get('pdf.fonttype')!r}; must be 42 (editable TrueType)")
     fig.canvas.draw()
     r = fig.canvas.get_renderer()
+    tb = fig.get_tightbbox(r)
+    if tb is not None and plt.rcParams.get('savefig.bbox') == 'tight':
+        pad = float(plt.rcParams.get('savefig.pad_inches', 0.03) or 0.0)
+        tw, th = tb.width + 2 * pad, tb.height + 2 * pad
+        if tw > MAX_W + 0.05 or th > MAX_H + 0.05:
+            issues.append(f'tight exported figure is {tw:.1f} x {th:.1f} in; max {MAX_W} x {MAX_H}')
+
     texts = _texts(fig)
+    fig_bb = fig.bbox
+    clip_tol = 3.0 * fig.dpi / 72.0
+
     for t in texts:
         if t.get_fontsize() < MIN_FONT - 0.01:
             issues.append(f'font {t.get_fontsize():.1f} pt < {MIN_FONT} pt: "{t.get_text()[:30]}"')
+        font_issue = _check_text_font(t)
+        if font_issue:
+            issues.append(font_issue)
+        bb = t.get_window_extent(r)
+        if (bb.x0 < fig_bb.x0 - clip_tol or bb.x1 > fig_bb.x1 + clip_tol
+                or bb.y0 < fig_bb.y0 - clip_tol or bb.y1 > fig_bb.y1 + clip_tol):
+            issues.append(f'text clipped by figure bounds: "{t.get_text()[:30]}"')
+
     figtexts = [t for t in fig.texts if t.get_text().strip()]
     for t in figtexts:
         if '\n' in t.get_text() or len(t.get_text()) > 120:
             issues.append(f'caption-like text inside the figure ("{t.get_text()[:40]}..."); put it in the caption')
-    if fig._suptitle is not None and fig._suptitle.get_text().strip() and len(fig.axes) == 1:
+    if fig._suptitle is not None and fig._suptitle.get_text().strip() and _data_panel_count(fig) <= 1:
         issues.append('figure-wide title on a single panel; use the axis title or the caption')
-    boxes = [(t, t.get_window_extent(r).expanded(0.98, 0.9)) for t in texts]
+
+    boxes = [(t, t.get_window_extent(r), t.get_window_extent(r).expanded(0.98, 0.9)) for t in texts]
     for i in range(len(boxes)):
         for j in range(i + 1, len(boxes)):
-            ti, tj = boxes[i][0], boxes[j][0]
+            ti, raw_i, a = boxes[i]
+            tj, raw_j, b = boxes[j]
             ri, rj = ti.get_rotation() % 180, tj.get_rotation() % 180
-            if ri == rj and ri not in (0, 90):
-                # parallel rotated labels (e.g. slanted tick labels): their axis-aligned boxes overlap even
-                # when the text does not. They collide only if the anchors are closer, perpendicular to
-                # the text direction, than the text height.
-                (xi, yi), (xj, yj) = ti.get_window_extent(r).p0, tj.get_window_extent(r).p0
-                th = math.radians(ri)
-                perp = abs(-(xj - xi) * math.sin(th) + (yj - yi) * math.cos(th))
-                if perp >= 0.9 * ti.get_fontsize() * fig.dpi / 72:
-                    continue
-            a, b = boxes[i][1], boxes[j][1]
             ov = max(0, min(a.x1, b.x1) - max(a.x0, b.x0)) * max(0, min(a.y1, b.y1) - max(a.y0, b.y0))
-            if ov > 4:
-                issues.append(f'text overlap: "{boxes[i][0].get_text()[:20]}" / "{boxes[j][0].get_text()[:20]}"')
-    # text on top of data markers
+            if ov <= 4:
+                continue
+            if (ri not in (0, 90) or rj not in (0, 90)) and not _obb_overlap(
+                raw_i, ri, ti.get_fontsize(), raw_j, rj, tj.get_fontsize(), fig.dpi
+            ):
+                continue
+            issues.append(f'text overlap: "{ti.get_text()[:20]}" / "{tj.get_text()[:20]}"')
+
+    # text on top of data markers + axes-clipped text
     for ax in fig.axes:
+        ax_bb = ax.get_window_extent(r)
         pts = []
         for ln in ax.get_lines():
             if not ln.get_visible():
                 continue
-            xy = ln.get_xydata()
-            if len(xy) and (ln.get_marker() not in (None, '', 'None', ' ') or len(xy) > 20):
-                # markers, and dense traces (vertices are close enough to stand in for the line)
+            xy = np.asarray(ln.get_xydata(), dtype=float)
+            if not len(xy):
+                continue
+            has_marker = ln.get_marker() not in (None, '', 'None', ' ')
+            if has_marker or len(xy) > 20:
                 pts += list(ln.get_transform().transform(xy))
+            elif len(xy) >= 3 and ln.get_clip_on():
+                rgb = _extract_rgba(ln.get_color())
+                if rgb is not None and mcolors.to_hex(rgb) not in _NEUTRAL_HEX:
+                    t_xy = ln.get_transform().transform(xy)
+                    for k in range(len(t_xy) - 1):
+                        p0, p1 = t_xy[k], t_xy[k + 1]
+                        if np.all(np.isfinite(p0)) and np.all(np.isfinite(p1)):
+                            alphas = np.linspace(0.0, 1.0, 9)[:, None]
+                            pts.extend(p0 * (1.0 - alphas) + p1 * alphas)
         for c in ax.collections:
             try:
                 off = c.get_offsets()
@@ -273,18 +422,35 @@ def check(fig):
             if not t.get_text().strip():
                 continue
             bb = t.get_window_extent(r)
+            ann_clip = getattr(t, 'get_annotation_clip', lambda: True)()
+            if t.get_clip_on() and ann_clip is not False and (
+                bb.x0 < ax_bb.x0 - clip_tol or bb.x1 > ax_bb.x1 + clip_tol
+                or bb.y0 < ax_bb.y0 - clip_tol or bb.y1 > ax_bb.y1 + clip_tol
+            ):
+                issues.append(f'text clipped by axes bounds: "{t.get_text()[:30]}"')
             pad = 2.0 * fig.dpi / 72          # about a marker radius
             for x, y in pts:
                 if bb.x0 - pad < x < bb.x1 + pad and bb.y0 - pad < y < bb.y1 + pad:
                     issues.append(f'text on a data point: "{t.get_text()[:20]}"')
                     break
-    n_legend_entries = sum(len(ax.get_legend().get_texts()) for ax in fig.axes if ax.get_legend())
+
+    seen_leg_ids = set()
+    all_legends = []
+    for leg in [ax.get_legend() for ax in fig.axes if ax.get_legend()] + list(getattr(fig, 'legends', []) or []):
+        if id(leg) not in seen_leg_ids:
+            seen_leg_ids.add(id(leg))
+            all_legends.append(leg)
+
+    n_legend_entries = sum(len(leg.get_texts()) for leg in all_legends)
     if n_legend_entries > 6:
         issues.append(f'{n_legend_entries} legend entries; split the figure or label directly')
+    for leg in all_legends:
+        issues += [f'legend colours {a} and {b} look alike to colour-blind readers (delta E {de} < {MIN_DELTA_E:g})'
+                   for a, b, de in cvd_conflicts(_legend_colors(leg))]
     for ax in fig.axes:
-        if ax.get_legend():
-            issues += [f'legend colours {a} and {b} look alike to colour-blind readers (delta E {de} < {MIN_DELTA_E:g})'
-                       for a, b, de in cvd_conflicts(_legend_colors(ax.get_legend()))]
+        if not ax.get_legend() and not getattr(fig, 'legends', None):
+            issues += [f'series colours {a} and {b} look alike to colour-blind readers (delta E {de} < {MIN_DELTA_E:g})'
+                       for a, b, de in cvd_conflicts(_direct_series_colors(ax))]
     return sorted(set(issues))
 
 
@@ -301,28 +467,60 @@ def forget(outdir):
         del _SAVED[stem]
 
 
-def save(fig, stem, caption=None, png=True, strict=None, quiet=False):
+def _atomic_write_file(path, payload, mode=0o600):
+    target = os.path.abspath(os.fspath(path))
+    parent = os.path.dirname(target)
+    if os.path.islink(target) or (parent and os.path.islink(parent)):
+        raise ValueError(f'refusing to write figure output through symlink: {os.path.basename(target)}')
+    os.makedirs(parent, exist_ok=True)
+    tmp_path = os.path.join(parent, f'.{os.path.basename(target)}.tmp.{os.getpid()}.{secrets.token_hex(6)}')
+    fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
+    try:
+        with os.fdopen(fd, 'wb') as fh:
+            fh.write(payload)
+            fh.flush()
+            os.fsync(fh.fileno())
+        if os.path.islink(target):
+            raise ValueError(f'refusing to overwrite symlink figure output: {os.path.basename(target)}')
+        os.replace(tmp_path, target)
+    except BaseException:
+        try:
+            if os.path.lexists(tmp_path):
+                os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
+def save(fig, stem, caption=None, png=True, strict=None, quiet=False, require_caption=None):
     """Write <stem>.pdf (+ .png, + .caption.txt) after checking the figure against FIGURES.md."""
-    strict = strict if strict is not None else os.environ.get('LABSTYLE_STRICT') == '1'
+    stem_str = os.fspath(stem)
+    env_strict = os.environ.get('LABSTYLE_STRICT', '').strip() == '1'
+    strict = True if env_strict else (bool(strict) if strict is not None else False)
+    must_have_caption = True if env_strict else (strict if require_caption is None else bool(require_caption))
     issues = check(fig)
+    cleaned_caption = textwrap.dedent(caption).strip() if isinstance(caption, str) else ''
+    if must_have_caption and not cleaned_caption:
+        issues = sorted(set(issues + [f'missing caption sidecar: pass caption=... to write {os.path.basename(stem_str)}.caption.txt']))
     if issues:
-        msg = f'{os.path.basename(stem)}: ' + '; '.join(issues)
+        msg = f'{os.path.basename(stem_str)}: ' + '; '.join(issues)
         if strict:
             plt.close(fig)
             raise ValueError('figure rules: ' + msg)
         if not quiet:
             print('FIGURE WARNING', msg)
-    os.makedirs(os.path.dirname(os.path.abspath(stem)), exist_ok=True)
-    fig.savefig(stem + '.pdf')
+    pdf_buf = io.BytesIO()
+    fig.savefig(pdf_buf, format='pdf')
+    _atomic_write_file(stem_str + '.pdf', pdf_buf.getvalue())
     if png:
-        fig.savefig(stem + '.png', dpi=300)
-    if caption:
-        with open(stem + '.caption.txt', 'w') as fh:
-            fh.write(textwrap.dedent(caption).strip() + '\n')
+        png_buf = io.BytesIO()
+        fig.savefig(png_buf, format='png', dpi=300)
+        _atomic_write_file(stem_str + '.png', png_buf.getvalue())
+    if cleaned_caption:
+        _atomic_write_file(stem_str + '.caption.txt', (cleaned_caption + '\n').encode('utf-8'))
     plt.close(fig)
-    name = os.path.basename(stem)
-    _SAVED[os.path.abspath(stem)] = dict(pdf=name + '.pdf', png=name + '.png' if png else None,
-                                         captionFile=name + '.caption.txt' if caption else None,
-                                         styleAudit=dict(status='flagged' if issues else 'pass', issues=issues))
+    name = os.path.basename(stem_str)
+    _SAVED[os.path.abspath(stem_str)] = dict(pdf=name + '.pdf', png=name + '.png' if png else None,
+                                             captionFile=name + '.caption.txt' if cleaned_caption else None,
+                                             styleAudit=dict(status='flagged' if issues else 'pass', issues=issues))
     return issues
-

@@ -9,7 +9,7 @@ RUN_DIR holds the per-well CSV export from TapeStation Analysis software:
   *_compactRegionTable.csv   optional (region metrics)
   *_Electropherogram.csv     optional (plots, pseudo-gel)
   *_runProperties.csv        optional (assay, date)
-Agilent writes these in cp1252 (the pg/µl header has a micro sign).
+Agilent writes these in cp1252 or UTF-8 (with or without BOM).
 
 Sample sheet: Well,Sample_Name,Confirmed[,anything else]. The export carries no sample names, so the
 sheet is the only record of which lane is which. --draft-sheet writes one to fill in. Results carry
@@ -18,7 +18,7 @@ sample names only when every lane has a name and Confirmed = yes; otherwise they
 
 Outputs: qc_table.csv, qc.json, run.osi.json, electropherograms.png, gel_labeled.png.
 """
-import argparse, csv, os, re, sys
+import argparse, csv, io, math, os, re, sys
 import numpy as np
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), '..', '..', '..', '_shared'))
@@ -27,42 +27,112 @@ import osi_run
 from osi_run import SkillError
 
 LADDER_WORDS = ('ladder',)
+CANDIDATE_TICKS = (15, 25, 50, 100, 200, 300, 500, 700, 1000, 1500, 2000, 3000, 4000, 5000, 10000, 20000, 60000)
 
 
 # ------------------------------------------------------------------ reading
 def find(run_dir, suffix, required=True):
+    if not os.path.isdir(run_dir):
+        raise SkillError('NOT_FOUND', f'run directory not found: {os.path.basename(os.path.abspath(run_dir))}')
     hits = sorted(f for f in os.listdir(run_dir) if f.endswith(suffix))
     if not hits:
         if required:
-            sys.exit(f'no *{suffix} in {run_dir}')
+            raise SkillError('NOT_FOUND', f'no *{suffix} in {os.path.basename(os.path.abspath(run_dir))}')
         return None
     if len(hits) > 1:
-        sys.exit(f'more than one *{suffix} in {run_dir}: {hits}')
+        raise SkillError('INVALID_ARGUMENT', f'more than one *{suffix} in {os.path.basename(os.path.abspath(run_dir))}: {hits}')
     return os.path.join(run_dir, hits[0])
 
 
+def _read_decoded_text(path):
+    """Auto-detect UTF-8 BOM, UTF-8, or Agilent cp1252 CSV encoding."""
+    with open(path, 'rb') as fh:
+        raw = fh.read()
+    if raw.startswith(b'\xef\xbb\xbf'):
+        return raw.decode('utf-8-sig')
+    try:
+        return raw.decode('utf-8')
+    except UnicodeDecodeError:
+        return raw.decode('cp1252')
+
+
 def rows(path):
-    with open(path, newline='', encoding='cp1252') as fh:
-        return list(csv.DictReader(fh))
+    return list(csv.DictReader(io.StringIO(_read_decoded_text(path), newline='')))
+
+
+def col_with_header(r, *names):
+    """Match column header by prefix (ignoring BOM/whitespace) and return (header, value)."""
+    for n in names:
+        nl = n.lower()
+        for k in r:
+            if k:
+                ks = k.lstrip('\ufeff').strip()
+                if ks.lower().startswith(nl):
+                    return ks, r[k]
+    return None, None
 
 
 def col(r, *names):
-    """Header spelling varies between assays and software versions; match by prefix."""
-    for n in names:
-        for k in r:
-            if k and k.strip().lower().startswith(n.lower()):
-                return r[k]
-    return None
+    return col_with_header(r, *names)[1]
 
 
 def num(v):
     if v is None:
         return None
-    v = str(v).strip().replace(',', '')
+    s = str(v).strip().replace(',', '')
+    if not s or s == '-':
+        return None
     try:
-        return float(v) if v not in ('', '-', 'NaN') else None
+        val = float(s)
     except ValueError:
         return None
+    return val if math.isfinite(val) else None
+
+
+def num_bound(v):
+    """Parse plain finite floats or instrument bound strings like '>1500' / '<25'."""
+    if v is None:
+        return None, ''
+    s = str(v).strip().replace(',', '')
+    m = re.fullmatch(r'(>=|<=|>|<)\s*(.+)', s)
+    if m:
+        val = num(m.group(2))
+        return (val, m.group(1)) if val is not None else (None, '')
+    return num(v), ''
+
+
+def _norm_unit_header(header):
+    if not header:
+        return ''
+    return header.lower().replace('µ', 'u').replace('μ', 'u').replace(' ', '')
+
+
+def _molarity_to_nM(header, raw_val):
+    """Convert Agilent molarity column to canonical nmol/L (nM) based on the header unit bracket."""
+    val = num(raw_val)
+    h = _norm_unit_header(header)
+    if 'nmol/l' in h or '[nm]' in h or '(nm)' in h:
+        return val, True
+    if 'pmol/l' in h or '[pm]' in h or '(pm)' in h:
+        return (val / 1000.0 if val is not None else None), True
+    if 'umol/l' in h or '[um]' in h or '(um)' in h:
+        return (val * 1000.0 if val is not None else None), True
+    if 'fmol/l' in h or '[fm]' in h or '(fm)' in h:
+        return (val / 1e6 if val is not None else None), True
+    return None, False
+
+
+def _conc_to_pg_ul(header, raw_val):
+    """Convert Agilent concentration column to canonical pg/µl based on the header unit bracket."""
+    val = num(raw_val)
+    h = _norm_unit_header(header)
+    if 'pg/ul' in h:
+        return val, True
+    if 'ng/ul' in h:
+        return (val * 1000.0 if val is not None else None), True
+    if 'ug/ul' in h:
+        return (val * 1e6 if val is not None else None), True
+    return None, False
 
 
 def well_key(w):
@@ -78,11 +148,24 @@ def read_peaks(run_dir):
     out = {}
     for r in rows(find(run_dir, '_compactPeakTable.csv')):
         w = (col(r, 'Well') or '').strip()
+        if not w:
+            continue
         out.setdefault(w, dict(desc=(col(r, 'Sample Description') or '').strip(), peaks=[]))
+        sz, sz_bound = num_bound(col(r, 'Size'))
+        conc_h, conc_raw = col_with_header(r, 'Calibrated Conc', 'Conc')
+        conc_pg, _ = _conc_to_pg_ul(conc_h, conc_raw)
+        mol_h, mol_raw = col_with_header(r, 'Peak Molarity', 'Molarity')
+        mol_nm, mol_ok = _molarity_to_nM(mol_h, mol_raw)
         out[w]['peaks'].append(dict(
-            size_bp=num(col(r, 'Size')), conc_pg_ul=num(col(r, 'Calibrated Conc')),
-            molarity_pM=num(col(r, 'Peak Molarity')), pct_area=num(col(r, '% Integrated Area')),
-            comment=(col(r, 'Peak Comment') or '').strip(), observation=(col(r, 'Observations') or '').strip()))
+            size_bp=sz,
+            size_bound=sz_bound,
+            conc_pg_ul=conc_pg,
+            molarity_nM=mol_nm,
+            molarity_pM=(mol_nm * 1000.0 if (mol_nm is not None and mol_ok) else None),
+            pct_area=num(col(r, '% Integrated Area')),
+            comment=(col(r, 'Peak Comment') or '').strip(),
+            observation=(col(r, 'Observations') or '').strip(),
+        ))
     return out
 
 
@@ -93,10 +176,24 @@ def read_regions(run_dir):
         return out
     for r in rows(p):
         w = (col(r, 'WellId', 'Well') or '').strip()
+        if not w:
+            continue
+        conc_h, conc_raw = col_with_header(r, 'Conc')
+        conc_pg, conc_ok = _conc_to_pg_ul(conc_h, conc_raw)
+        mol_h, mol_raw = col_with_header(r, 'Region Molarity', 'Molarity')
+        mol_nm, mol_ok = _molarity_to_nM(mol_h, mol_raw)
         out.setdefault(w, []).append(dict(
-            frm=num(col(r, 'From')), to=num(col(r, 'To')), avg_bp=num(col(r, 'Average Size')),
-            conc_pg_ul=num(col(r, 'Conc')), molarity_pM=num(col(r, 'Region Molarity')),
-            pct_total=num(col(r, '% of Total')), comment=(col(r, 'Region Comment') or '').strip()))
+            frm=num(col(r, 'From')),
+            to=num(col(r, 'To')),
+            avg_bp=num(col(r, 'Average Size')),
+            conc_pg_ul=conc_pg,
+            conc_unit_ok=conc_ok,
+            molarity_nM=mol_nm,
+            molarity_pM=(mol_nm * 1000.0 if (mol_nm is not None and mol_ok) else None),
+            molarity_unit_ok=mol_ok,
+            pct_total=num(col(r, '% of Total')),
+            comment=(col(r, 'Region Comment') or '').strip(),
+        ))
     return out
 
 
@@ -105,18 +202,17 @@ def read_props(run_dir):
     if not p:
         return {}
     r = rows(p)
-    return {k.strip(): (v or '').strip() for k, v in r[0].items() if k} if r else {}
+    return {k.lstrip('\ufeff').strip(): (v or '').strip() for k, v in r[0].items() if k} if r else {}
 
 
 def read_trace(run_dir):
     p = find(run_dir, '_Electropherogram.csv', required=False)
     if not p:
         return None
-    with open(p, newline='', encoding='cp1252') as fh:
-        rd = csv.reader(fh)
-        hdr = next(rd)
-        data = np.array([[float(x or 0) for x in r] for r in rd if r])
-    wells = [h.split(':')[0].strip() for h in hdr]
+    rd = csv.reader(io.StringIO(_read_decoded_text(p), newline=''))
+    hdr = next(rd)
+    data = np.array([[float(x or 0) for x in r] for r in rd if r])
+    wells = [h.lstrip('\ufeff').split(':')[0].strip() for h in hdr]
     return {w: data[:, i] for i, w in enumerate(wells)}
 
 
@@ -159,6 +255,22 @@ def attribution(sheet, wells, run_wells):
 
 
 # ------------------------------------------------------------------ sizing
+def _assay_bounds(peaks):
+    """Derive (lo_marker_bp, hi_marker_bp, inner_lo_bp, inner_hi_bp) from the ladder lane."""
+    lad = [w for w, info in peaks.items() if is_ladder(w, info.get('desc', ''))]
+    if lad:
+        sizes = sorted(p['size_bp'] for p in peaks[lad[0]]['peaks'] if p['size_bp'] is not None and p['size_bp'] > 0)
+        if len(sizes) >= 2:
+            lo_bp, hi_bp = float(sizes[0]), float(sizes[-1])
+            if lo_bp == 25.0 and hi_bp == 1500.0:
+                return 25.0, 1500.0, 35.0, 1100.0
+            inner_lo = lo_bp * 1.4
+            inner_hi = hi_bp * 0.8
+            if inner_hi > inner_lo:
+                return lo_bp, hi_bp, inner_lo, inner_hi
+    return 25.0, 1500.0, 35.0, 1100.0
+
+
 def peak_positions(y, n, min_dist=5):
     from scipy.signal import find_peaks
     pk, pr = find_peaks(y, distance=min_dist, prominence=max(y.max() * 0.02, 1e-9))
@@ -178,6 +290,8 @@ def size_axis(trace, peaks):
         return None
     L = lad[0]
     sizes = sorted(p['size_bp'] for p in peaks[L]['peaks'] if p['size_bp'])
+    if len(sizes) < 2:
+        return None
     pos = peak_positions(trace[L], len(sizes))
     if pos is None:
         return None
@@ -206,41 +320,84 @@ def size_axis(trace, peaks):
 
 
 # ------------------------------------------------------------------ QC
+def _is_outside_peak(p):
+    return bool(p.get('size_bound')) or 'outside' in p['comment'].lower() or p['size_bp'] is None
+
+
 def lane_qc(well, info, regs, region, below):
     pk = [p for p in info['peaks'] if 'marker' not in p['observation'].lower()]
-    inside = [p for p in pk if 'outside' not in p['comment'].lower()]
-    main = max(inside or pk, key=lambda p: p['pct_area'] or 0) if pk else None
+    inside = [p for p in pk if not _is_outside_peak(p)]
+    sized = [p for p in pk if p['size_bp'] is not None]
+    main = max(inside or sized or pk, key=lambda p: p['pct_area'] or 0) if pk else None
     reg = None
     for r in regs or []:
         if r['frm'] == region[0] and r['to'] == region[1]:
             reg = r
-    below_pct = sum(p['pct_area'] or 0 for p in pk if (p['size_bp'] or 0) < below)
-    rec = dict(well=well,
-               main_peak_bp=main and main['size_bp'], main_peak_pct_area=main and main['pct_area'],
-               main_peak_conc_pg_ul=main and main['conc_pg_ul'],
-               other_peaks='; '.join(f"{p['size_bp']:g} bp ({p['pct_area']:g}%)" for p in pk
-                                     if p is not main and p['size_bp'] and p['pct_area']),
-               region=f'{region[0]:g}-{region[1]:g}',
-               region_avg_bp=reg and reg['avg_bp'], region_conc_pg_ul=reg and reg['conc_pg_ul'],
-               region_molarity_nM=reg and reg['molarity_pM'] and reg['molarity_pM'] / 1000,
-               region_pct_total=reg and reg['pct_total'], pct_area_below=round(below_pct, 2))
+    # Exclude unsized (None) and upper-bounded (> / >=) peaks from below-cutoff dimer area
+    below_pct = sum(
+        p['pct_area'] or 0
+        for p in pk
+        if p['size_bp'] is not None and p.get('size_bound') not in ('>', '>=') and p['size_bp'] < below
+    )
+    rec = dict(
+        well=well,
+        main_peak_bp=main['size_bp'] if main is not None else None,
+        main_peak_bound=main.get('size_bound', '') if main is not None else '',
+        main_peak_pct_area=main['pct_area'] if main is not None else None,
+        main_peak_conc_pg_ul=main['conc_pg_ul'] if main is not None else None,
+        other_peaks='; '.join(
+            f"{p.get('size_bound', '')}{p['size_bp']:g} bp ({p['pct_area']:g}%)"
+            for p in pk
+            if p is not main and p['size_bp'] is not None and p['pct_area'] is not None
+        ),
+        region=f'{region[0]:g}-{region[1]:g}',
+        region_avg_bp=reg['avg_bp'] if reg is not None else None,
+        region_conc_pg_ul=reg['conc_pg_ul'] if reg is not None else None,
+        region_molarity_nM=reg['molarity_nM'] if reg is not None else None,
+        region_pct_total=reg['pct_total'] if reg is not None else None,
+        pct_area_below=round(below_pct, 2),
+        _molarity_unit_ok=reg['molarity_unit_ok'] if reg is not None else False,
+    )
     warn = []
     if not reg:
-        have = ', '.join(f"{r['frm']:g}-{r['to']:g}" for r in regs or []) or 'none'
+        have = ', '.join(
+            f"{r['frm']:g}-{r['to']:g}" for r in (regs or []) if r['frm'] is not None and r['to'] is not None
+        ) or 'none'
         warn.append(f'{well}: no {region[0]:g}-{region[1]:g} bp region in the export (regions: {have})')
-    elif reg['pct_total'] is not None and reg['pct_total'] < 50:
-        warn.append(f"{well}: region holds only {reg['pct_total']:.1f}% of the lane")
+    else:
+        if not reg['molarity_unit_ok']:
+            warn.append(f'{well}: unrecognized molarity unit in region table header')
+        if reg['pct_total'] is not None and reg['pct_total'] < 50:
+            warn.append(f"{well}: region holds only {reg['pct_total']:.1f}% of the lane")
     if below_pct >= 5:
         warn.append(f'{well}: {below_pct:.1f}% of area below {below:g} bp (primer/adapter dimer?)')
-    if any('outside' in p['comment'].lower() for p in pk):
+    if any('outside' in p['comment'].lower() or p.get('size_bound') for p in pk):
         warn.append(f'{well}: peak(s) outside the sizing range')
+    if any(p['size_bp'] is None for p in pk):
+        warn.append(f'{well}: unsized peak(s) in peak table')
     if not pk:
         warn.append(f'{well}: no sample peaks')
     return rec, warn
 
 
 # ------------------------------------------------------------------ figures (rules: _shared/FIGURES.md)
+def _bounds_from_axes(axes):
+    """Derive (lo_bp, hi_bp, inner_lo, inner_hi) from the sized bp axes."""
+    if axes:
+        chunks = [v[np.isfinite(v) & (v > 0)] for v in axes.values() if np.isfinite(v).any()]
+        if chunks:
+            vals = np.concatenate(chunks)
+            if len(vals):
+                lo_bp, hi_bp = float(np.round(vals.min(), 4)), float(np.round(vals.max(), 4))
+                if abs(lo_bp - 25.0) < 0.5 and abs(hi_bp - 1500.0) < 5.0:
+                    return 25.0, 1500.0, 35.0, 1100.0
+                if hi_bp > lo_bp * 2.0:
+                    return lo_bp, hi_bp, lo_bp * 1.4, hi_bp * 0.8
+    return 25.0, 1500.0, 35.0, 1100.0
+
+
 def plot_traces(trace, axes, wells, labels, stem):
+    lo_bp, hi_bp, inner_lo, inner_hi = _bounds_from_axes(axes)
     n = len(wells)
     fig, ax = labstyle.figure('single', nrows=n, size=(3.5, min(0.62 * n + 0.6, 9)), sharex=True)
     ax = np.atleast_1d(ax)
@@ -248,7 +405,7 @@ def plot_traces(trace, axes, wells, labels, stem):
         x = axes[w] if axes else np.arange(len(trace[w]))
         a.plot(x, trace[w], color=labstyle.BLUE, lw=0.8)
         if axes:
-            inner = np.isfinite(x) & (x > 35) & (x < 1100)
+            inner = np.isfinite(x) & (x > inner_lo) & (x < inner_hi)
             if inner.any() and trace[w][inner].max() > 0:
                 a.set_ylim(0, trace[w][inner].max() * 1.25)   # markers can run off the top
         a.set_title(labels.get(w, w), fontsize=7, pad=1)
@@ -256,8 +413,13 @@ def plot_traces(trace, axes, wells, labels, stem):
         if a is not ax[-1]:
             a.tick_params(axis='x', which='both', bottom=False, labelbottom=False)
     if axes:
-        ax[-1].set_xscale('log'); ax[-1].set_xlim(20, 2000)
-        ax[-1].set_xticks([25, 50, 100, 200, 500, 1000]); ax[-1].set_xticklabels([25, 50, 100, 200, 500, 1000])
+        xlim_lo, xlim_hi = lo_bp * 0.8, hi_bp * 1.33
+        ticks = [t for t in CANDIDATE_TICKS if lo_bp <= t <= hi_bp]
+        if len(ticks) > 7:
+            ticks = ticks[::max(1, int(round(len(ticks) / 6)))]
+        ax[-1].set_xscale('log'); ax[-1].set_xlim(xlim_lo, xlim_hi)
+        if ticks:
+            ax[-1].set_xticks(ticks); ax[-1].set_xticklabels(ticks)
         ax[-1].set_xlabel('Size (bp)')
     else:
         ax[-1].set_xlabel('Data point (no ladder found)')
@@ -269,23 +431,28 @@ def plot_gel(trace, axes, wells, labels, groups, stem):
     """Pseudo-gel rendered from the traces on a common log-bp axis, one intensity scale for all lanes."""
     if not axes:
         return
-    grid = np.logspace(np.log10(25), np.log10(1500), 400)
+    lo_bp, hi_bp, inner_lo, inner_hi = _bounds_from_axes(axes)
+    grid = np.logspace(np.log10(lo_bp), np.log10(hi_bp), 400)
     cols = {}
     for w in wells:
         x, y = axes[w], trace[w]
         ok = np.isfinite(x)
         if ok.sum() >= 3:
             cols[w] = np.interp(grid, x[ok], y[ok])
-    inner = (grid > 35) & (grid < 1100)
-    vmax = max(c[inner].max() for c in cols.values()) or 1
+    if not cols:
+        return
+    inner = (grid > inner_lo) & (grid < inner_hi)
+    vmax = max((c[inner].max() if inner.any() else c.max()) for c in cols.values()) or 1
     fig, ax = labstyle.figure('image', size=(min(0.32 * len(wells) + 1.0, 7.0), 3.0))
     for i, w in enumerate(wells):
         if w in cols:
             ax.imshow(np.clip(cols[w] / vmax, 0, 1)[:, None] ** 0.5, cmap='gray_r', vmin=0, vmax=1, aspect='auto',
                       interpolation='nearest', extent=[i - 0.38, i + 0.38, 0, 1], origin='lower')
-    ticks = [25, 50, 100, 200, 300, 500, 700, 1000, 1500]
+    ticks = [t for t in CANDIDATE_TICKS if lo_bp <= t <= hi_bp]
+    if len(ticks) > 9:
+        ticks = ticks[::max(1, int(round(len(ticks) / 8)))]
     ax.set_xlim(-0.6, len(wells) - 0.4); ax.set_ylim(0, 1)
-    ax.set_yticks([np.log10(t / 25) / np.log10(1500 / 25) for t in ticks]); ax.set_yticklabels(ticks)
+    ax.set_yticks([np.log10(t / lo_bp) / np.log10(hi_bp / lo_bp) for t in ticks]); ax.set_yticklabels(ticks)
     ax.set_ylabel('Size (bp)')
     ax.set_xticks(range(len(wells)))
     ax.set_xticklabels([labels.get(w, w) for w in wells], rotation=60, ha='right')
@@ -311,17 +478,28 @@ def record(rec, recs, peaks, sheet, confirmed, below):
     for r in recs:
         w = r['well']
         who = f"{w} {r['sample']}" if confirmed else w
-        peak_ok = any(p['size_bp'] == r['main_peak_bp'] and 'outside' not in p['comment'].lower() for p in peaks[w]['peaks'])
-        rec.check('sample_peak', 'pass' if r['main_peak_bp'] and peak_ok else 'flagged', sample=who)
+        sample_pks = [p for p in peaks[w]['peaks'] if 'marker' not in p['observation'].lower()]
+        peak_ok = any(
+            p['size_bp'] == r['main_peak_bp'] and not _is_outside_peak(p)
+            for p in sample_pks
+        )
+        bound_op = r.get('main_peak_bound') or ''
+        rec.check('sample_peak', 'pass' if r['main_peak_bp'] is not None and peak_ok else 'flagged', sample=who)
         pct = r['region_pct_total']
         rec.check('region_share', 'missing_evidence' if pct is None else 'pass' if pct >= 50 else 'flagged', sample=who)
-        empty = r['main_peak_bp'] is None           # no peaks to take a share of: 0% would read as clean
+        empty = not any(p['size_bp'] is not None for p in sample_pks)
         rec.check('small_fragments', 'missing_evidence' if empty else 'pass' if r['pct_area_below'] < 5 else 'flagged', sample=who, detail=f'below {below:g} bp')
         rec.metric('main_peak_size', r['main_peak_bp'], '{bp}', sample=who,
-                   missing=() if peak_ok else ['a peak inside the sizing range'])
+                   bound=bound_op if (r['main_peak_bp'] is not None and bound_op) else '',
+                   missing=() if (peak_ok or (r['main_peak_bp'] is not None and bound_op)) else ['a peak inside the sizing range'])
         gone = ['the region in the instrument export'] if r['region_avg_bp'] is None else ()
+        mol_missing = (
+            gone if gone
+            else ['recognized molarity unit in region table header'] if not r.get('_molarity_unit_ok', True)
+            else ()
+        )
         rec.metric('region_mean_size', r['region_avg_bp'], '{bp}', sample=who, missing=gone)
-        rec.metric('region_molarity', r['region_molarity_nM'], 'nmol/L', sample=who, missing=gone)
+        rec.metric('region_molarity', r['region_molarity_nM'], 'nmol/L', sample=who, missing=mol_missing)
         rec.metric('region_share', pct, '%', sample=who, missing=gone)
         rec.metric('area_below_cutoff', r['pct_area_below'], '%', sample=who, missing=['a sample peak'] if empty else ())
     rec.table('qc_table.csv', 'grouped')
@@ -357,27 +535,31 @@ def run(run_dir, sheet=None, region=(300, 600), below=200, outdir=None, plots=Tr
             if k not in ('Well', 'Sample_Name', 'Confirmed') and k:
                 rec[k] = v
         recs.append(rec); warns += wn
-    with open(os.path.join(outdir, 'qc_table.csv'), 'w', newline='') as fh:
-        keys = list(dict.fromkeys(k for r in recs for k in r))
-        w_ = csv.DictWriter(fh, fieldnames=keys); w_.writeheader(); w_.writerows(recs)
+    record(rec_, recs, peaks, sh, confirmed, below)
+    public_recs = [
+        {k: v for k, v in r.items() if not k.startswith('_') and (k != 'main_peak_bound' or v)}
+        for r in recs
+    ]
+    keys = list(dict.fromkeys(k for r in public_recs for k in r))
+    osi_run.write_safe_csv(os.path.join(outdir, 'qc_table.csv'), public_recs, fieldnames=keys)
     out = dict(run_dir=os.path.basename(os.path.abspath(run_dir)), assay=props.get('Assay'), run_end=props.get('Run End Date'),
                software=props.get('Analysis Software Version'), region=list(region), below_bp=below,
-               samples=recs, warnings=warns, sample_sheet=confirmed,
+               samples=public_recs, warnings=warns, sample_sheet=confirmed,
                attribution_status=status, attribution_reason=why)
     if not confirmed:
         out['warnings'].insert(0, f'lanes are identified by well only ({why}); do not assign numbers to samples')
-    record(rec_, recs, peaks, sh, confirmed, below)
+    bounds = _assay_bounds(peaks)
     trace = read_trace(run_dir)
     axes = size_axis(trace, peaks) if trace else None
     if trace and axes:
         # size check: main peak from the trace vs the instrument's peak table
-        from scipy.signal import find_peaks
+        _, _, inner_lo, inner_hi = bounds
         chk = {}
-        for r in recs:
+        for r in public_recs:
             w, want = r['well'], r['main_peak_bp']
-            if w in trace and want and (r['main_peak_pct_area'] or 0) >= 20:
+            if w in trace and want and not r.get('main_peak_bound') and (r['main_peak_pct_area'] or 0) >= 20:
                 x, y = axes[w], trace[w]
-                ok = np.isfinite(x) & (x > 35) & (x < 1100)
+                ok = np.isfinite(x) & (x > inner_lo) & (x < inner_hi)
                 if ok.any():
                     chk[w] = dict(table_bp=want, trace_bp=float(x[ok][np.argmax(y[ok])]))
         out['size_check'] = chk
@@ -398,14 +580,16 @@ def run(run_dir, sheet=None, region=(300, 600), below=200, outdir=None, plots=Tr
 
 def draft_sheet(run_dir):
     p = os.path.join(run_dir, 'sample_sheet.csv')
-    if os.path.exists(p):
-        sys.exit(f'{p} exists; edit it or remove it first')
+    if os.path.lexists(p):
+        raise SkillError('INVALID_ARGUMENT', 'sample_sheet.csv already exists; edit it or remove it first')
     peaks = read_peaks(run_dir)
     wells = sorted((w for w, i in peaks.items() if not is_ladder(w, i['desc'])), key=well_key)
-    with open(p, 'w', newline='') as fh:
-        w = csv.writer(fh); w.writerow(['Well', 'Sample_Name', 'Group', 'Sample_Type', 'Confirmed'])
-        for x in wells:
-            w.writerow([x, peaks[x]['desc'], '', 'sample', ''])
+    fields = ['Well', 'Sample_Name', 'Group', 'Sample_Type', 'Confirmed']
+    sheet_rows = [
+        dict(Well=x, Sample_Name=peaks[x]['desc'], Group='', Sample_Type='sample', Confirmed='')
+        for x in wells
+    ]
+    osi_run.write_safe_csv(p, sheet_rows, fieldnames=fields)
     print(f'wrote {p} with {len(wells)} lanes; fill Sample_Name (and Group for gel brackets), '
           'then have the person who ran it set Confirmed to yes')
 

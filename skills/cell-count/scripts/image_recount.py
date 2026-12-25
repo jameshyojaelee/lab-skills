@@ -38,23 +38,24 @@ from scipy.signal import find_peaks
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), '..', '..', '..', '_shared'))
 import labstyle
 import osi_run
+from osi_run import SkillError
 
 
-FLAT_BACKGROUND = 20.0      # a channel image darker than this carries no usable signal
+FLAT_BACKGROUND = 20.0      # 8-bit baseline; scaled automatically for 12/14/16-bit TIFFs
 
 
 def wilson(k, n, z=1.96):
-    if not n:
+    if not (math.isfinite(k) and math.isfinite(n) and n > 0 and 0 <= k <= n):
         return float('nan'), float('nan')
     p = k / n
     d = 1.0 + z * z / n
     c = (p + z * z / (2.0 * n)) / d
     h = z * math.sqrt(max(0.0, p * (1.0 - p) / n + z * z / (4.0 * n * n))) / d
-    return 100.0 * (c - h), 100.0 * (c + h)
+    return max(0.0, 100.0 * (c - h)), min(100.0, 100.0 * (c + h))
 
 
 def poisson_moi(frac):
-    if not (0.0 <= frac < 1.0):
+    if not (math.isfinite(frac) and 0.0 <= frac < 1.0):
         return float('nan')
     return -math.log(1.0 - frac)
 
@@ -100,17 +101,18 @@ def ellipse_mask(shape, cx, cy, a, b, th_deg, scale, radius):
     return (slice(y0, y1), slice(x0, x1)), (u / sa) ** 2 + (v / sb) ** 2 <= 1.0
 
 
-def leftmost_neg_mode(x, bw=0.75):
+def leftmost_neg_mode(x, bw=0.75, scale=1.0):
     """Find the leftmost prominent negative-population KDE mode, left-tail SD, and reflected excess.
 
-    Zooms into the lower intensity range so bright positives (even >80% positive or small N)
-    cannot collapse the negative peak into bin 0 or hijack argmax.
+    Normalizes by `scale` (1.0 for 8-bit, 16.06/64.25/257.0 for 12/14/16-bit) so KDE bandwidth
+    and debris thresholds adapt dynamically across bit depths while keeping 8-bit math exact.
     """
-    x = np.asarray(x, dtype=float)
+    scale = float(scale) if (math.isfinite(scale) and scale > 0) else 1.0
+    x = np.asarray(x, dtype=float) / scale
     n = len(x)
     if n < 10:
         med = float(np.median(x)) if n else 0.0
-        return med, 0.5, 0.0
+        return med * scale, 0.5 * scale, 0.0
 
     lo = float(np.percentile(x, 0.5)) - 1.0
     hi = min(float(np.percentile(x, 95)) + 1.0, max(lo + 16.0, float(np.percentile(x, 30)) + 10.0))
@@ -143,21 +145,25 @@ def leftmost_neg_mode(x, bw=0.75):
         sd = min(mad_sd, hwhm_sd) if math.isfinite(hwhm_sd) else mad_sd
     else:
         sd = hwhm_sd if math.isfinite(hwhm_sd) else bw
-    return mode, max(sd, 0.35), refl
+    return mode * scale, max(sd, 0.35) * scale, refl
 
 
-def fit_bleed_radon(bleed, primary, bw=0.8):
-    """Find optical bleed slope beta in [0.05, 0.90] maximizing leftmost negative ridge sharpness."""
-    bleed = np.asarray(bleed, dtype=float)
-    primary = np.asarray(primary, dtype=float)
-    mask = bleed > np.percentile(bleed, 15)
+def fit_bleed_radon(bleed, primary, bw=0.8, scale_bleed=1.0, scale_primary=1.0):
+    """Find optical bleed slope beta maximizing leftmost negative ridge sharpness."""
+    sb = float(scale_bleed) if (math.isfinite(scale_bleed) and scale_bleed > 0) else 1.0
+    sp = float(scale_primary) if (math.isfinite(scale_primary) and scale_primary > 0) else 1.0
+    bleed_raw = np.asarray(bleed, dtype=float)
+    primary_raw = np.asarray(primary, dtype=float)
+    bleed_n = bleed_raw / sb
+    primary_n = primary_raw / sp
+    mask = bleed_n > np.percentile(bleed_n, 15)
     if mask.sum() < 20:
-        mask = np.ones(len(bleed), dtype=bool)
-    gm, cm = bleed[mask], primary[mask]
+        mask = np.ones(len(bleed_n), dtype=bool)
+    gm, cm = bleed_n[mask], primary_n[mask]
 
-    best_score, best_beta = -1.0, 0.0
-    for beta in np.linspace(0.05, 0.90, 86):
-        r = cm - beta * gm
+    best_score, best_beta_n = -1.0, 0.0
+    for beta_n in np.linspace(0.05, 0.90, 86):
+        r = cm - beta_n * gm
         lo = float(np.percentile(r, 0.5)) - 1.0
         hi = min(float(np.percentile(r, 55)) + 4.0, lo + 20.0)
         if hi <= lo + 1.0:
@@ -170,18 +176,52 @@ def fit_bleed_radon(bleed, primary, bw=0.8):
         peaks, _ = find_peaks(dens, prominence=max(1e-4, 0.05 * float(dens.max())))
         score = float(dens[peaks[0]]) if len(peaks) else float(dens.max())
         if score > best_score:
-            best_score, best_beta = score, float(beta)
+            best_score, best_beta_n = score, float(beta_n)
 
-    resid = primary - best_beta * bleed
-    alpha, rsd, refl = leftmost_neg_mode(resid, bw=bw)
+    best_beta = best_beta_n * (sp / sb)
+    resid = primary_raw - best_beta * bleed_raw
+    alpha, rsd, refl = leftmost_neg_mode(resid, bw=bw, scale=sp)
     return alpha, best_beta, rsd, refl, resid - alpha
 
 
+def _infer_intensity_scale(raw_arr, float_2d):
+    """Return dynamic-range scale relative to 8-bit [0..255] (1.0 for uint8)."""
+    if raw_arr.dtype == np.uint8:
+        return 1.0
+    mx = float(np.nanmax(float_2d)) if float_2d.size else 0.0
+    if raw_arr.dtype == np.uint16:
+        if mx > 16383.0:
+            return 65535.0 / 255.0
+        if mx > 4095.0:
+            return 16383.0 / 255.0
+        if mx > 255.0:
+            return 4095.0 / 255.0
+        return 1.0
+    return (mx / 255.0) if mx > 512.0 else 1.0
+
+
+def load_tiff_with_scale(path):
+    """Load 2D or RGB/RGBA fluorescence/BF TIFF into (2D float64 array, dynamic_scale)."""
+    with Image.open(path) as im:
+        raw = np.asarray(im)
+    if raw.ndim == 2:
+        arr2d = raw.astype(float)
+    elif raw.ndim == 3 and raw.shape[2] in (1, 3, 4):
+        if raw.shape[2] == 1:
+            arr2d = raw[..., 0].astype(float)
+        else:
+            # Max across RGB preserves false-coloured single-channel exports (CFP/GFP/RFP) and grayscale R=G=B alike
+            arr2d = np.max(raw[..., :3], axis=2).astype(float)
+    else:
+        raise SkillError('INVALID_ARGUMENT', f'unsupported TIFF dimensions {raw.shape} in {os.path.basename(path)}')
+    return arr2d, _infer_intensity_scale(raw, arr2d)
+
+
 def load_tiff(path):
-    return np.asarray(Image.open(path), dtype=float)
+    return load_tiff_with_scale(path)[0]
 
 
-def segment_bf_cells(bf_img, min_r=4.5, max_r=30.0):
+def segment_bf_cells(bf_img, min_r=4.5, max_r=30.0, scale=1.0):
     """Segment cell ellipses directly from a Countess Brightfield TIFF (fallback for FL-based exports)."""
     bf = bf_img.astype(np.float32)
     small = bf[::4, ::4]
@@ -189,7 +229,7 @@ def segment_bf_cells(bf_img, min_r=4.5, max_r=30.0):
     bg = ndi.zoom(bg_small, (bf.shape[0] / small.shape[0], bf.shape[1] / small.shape[1]), order=1)
     resid = bf - bg
     mad = float(np.median(np.abs(resid - np.median(resid)))) * 1.4826
-    thr = max(8.0, 3.5 * mad)
+    thr = max(8.0 * float(scale), 3.5 * mad)
     mask = np.abs(resid) > thr
     mask = ndi.binary_closing(mask, structure=np.ones((3, 3)))
     mask = ndi.binary_fill_holes(mask)
@@ -260,6 +300,14 @@ def segment_bf_cells(bf_img, min_r=4.5, max_r=30.0):
     return cells
 
 
+def _finite_csv_num(raw, default=0.0):
+    try:
+        v = float(raw)
+        return v if math.isfinite(v) else default
+    except (TypeError, ValueError):
+        return default
+
+
 def measure_read(prefix, channel='CFP', bleed_channel='GFP', bleed_mode='auto',
                  bleed_regex=None, k_sigma=3.0, default_group=None):
     """Measure per-object net fluorescence and recount positives for a single Countess export."""
@@ -269,7 +317,7 @@ def measure_read(prefix, channel='CFP', bleed_channel='GFP', bleed_mode='auto',
     bld_path = f'{prefix}_{bleed_channel}.tiff' if bleed_channel else None
 
     if not os.path.exists(pri_path):
-        raise FileNotFoundError(f'Missing channel TIFF: {pri_path}')
+        raise SkillError('NOT_FOUND', f'Missing channel TIFF: {os.path.basename(pri_path)}')
 
     with open(csv_path, newline='', encoding='utf-8-sig') as fh:
         row = next(csv.DictReader(fh))
@@ -283,8 +331,9 @@ def measure_read(prefix, channel='CFP', bleed_channel='GFP', bleed_mode='auto',
     else:
         bf_path = f'{prefix}_BF.tiff'
         if not os.path.exists(bf_path):
-            raise ValueError(f'No Brightfield results in {json_path} and missing {bf_path}')
-        cells = segment_bf_cells(load_tiff(bf_path))
+            raise SkillError('INVALID_ARGUMENT', f'No Brightfield results in {os.path.basename(json_path)} and missing {os.path.basename(bf_path)}')
+        bf_img, bf_scale = load_tiff_with_scale(bf_path)
+        cells = segment_bf_cells(bf_img, scale=bf_scale)
         bf_fallback = True
 
     cidx = None
@@ -296,8 +345,13 @@ def measure_read(prefix, channel='CFP', bleed_channel='GFP', bleed_mode='auto',
             exc = r.get('NormalizedLightIntensity')
             break
 
-    pri_img = load_tiff(pri_path)
-    bld_img = load_tiff(bld_path) if (bld_path and os.path.exists(bld_path)) else None
+    pri_img, pri_scale = load_tiff_with_scale(pri_path)
+    if bld_path and os.path.exists(bld_path):
+        bld_img, bld_scale = load_tiff_with_scale(bld_path)
+        if bld_img.shape != pri_img.shape:
+            raise SkillError('INVALID_ARGUMENT', f'Bleed channel shape {bld_img.shape} != primary {pri_img.shape}')
+    else:
+        bld_img, bld_scale = None, 1.0
 
     occ = np.zeros(pri_img.shape, dtype=bool)
     for c in cells:
@@ -342,18 +396,18 @@ def measure_read(prefix, channel='CFP', bleed_channel='GFP', bleed_mode='auto',
         if bleed_regex:
             use_bleed = bool(re.search(bleed_regex, sample, flags=re.I))
         else:
-            use_bleed = len(net_bld) >= 30 and float(np.percentile(net_bld, 75)) > 6.0
+            use_bleed = len(net_bld) >= 30 and float(np.percentile(net_bld, 75)) > 6.0 * bld_scale
 
     warnings = []
     if use_bleed:
-        alpha, beta, rsd, refl, resid = fit_bleed_radon(net_bld, net_pri)
+        alpha, beta, rsd, refl, resid = fit_bleed_radon(net_bld, net_pri, scale_bleed=bld_scale, scale_primary=pri_scale)
         pos_k = resid > k_sigma * rsd
         pos_strict = resid > (k_sigma + 1.0) * rsd
         method = f'linear_bleed({bleed_channel}->{channel})'
         gate_mode, gate_sd, gate_val = alpha, rsd, k_sigma * rsd
         bleed_slope = beta
     else:
-        mode, sd, refl = leftmost_neg_mode(net_pri)
+        mode, sd, refl = leftmost_neg_mode(net_pri, scale=pri_scale)
         pos_k = net_pri > mode + k_sigma * sd
         pos_strict = net_pri > mode + (k_sigma + 1.0) * sd
         method = f'single_channel({channel})'
@@ -369,30 +423,33 @@ def measure_read(prefix, channel='CFP', bleed_channel='GFP', bleed_mode='auto',
     k_re_nc = int((pos_k & nc).sum())
     ci_lo, ci_hi = wilson(k_re, n)
     agg_pct = 100.0 * float(clumped.mean()) if n else float('nan')
+    flat_thresh = FLAT_BACKGROUND * pri_scale
 
     if n < 100:
         warnings.append(f'{sample} (ID {row.get("Count ID")}): low cell count (n={n})')
-    if agg_pct > 20.0:
+    if math.isfinite(agg_pct) and agg_pct > 20.0:
         warnings.append(f'{sample} (ID {row.get("Count ID")}): high aggregation ({agg_pct:.1f}%)')
-    if gbg_pri < FLAT_BACKGROUND:
+    if gbg_pri < flat_thresh:
         warnings.append(f'{sample} (ID {row.get("Count ID")}): flat/dark {channel} image (bg={gbg_pri:.1f})')
-    csv_total = int(float(row.get('Total cells counted') or 0))
+    csv_total = int(max(0.0, _finite_csv_num(row.get('Total cells counted'), 0.0)))
     inst_pct_val = round(100.0 * k_inst / n, 2) if n else float('nan')
     if bf_fallback:
         for cube_i in (1, 2):
             if (row.get(f'Cube {cube_i} name') or '').strip() == channel:
-                try:
-                    inst_pct_val = round(float(row.get(f'Cube {cube_i} (%)')), 2)
-                    k_inst = int(float(row.get(f'Cube {cube_i} cells counted') or 0))
-                except (TypeError, ValueError):
-                    pass
+                pct_f = _finite_csv_num(row.get(f'Cube {cube_i} (%)'), float('nan'))
+                if math.isfinite(pct_f):
+                    inst_pct_val = round(pct_f, 2)
+                k_inst = int(max(0.0, _finite_csv_num(row.get(f'Cube {cube_i} cells counted'), 0.0)))
                 break
-        csv_conc = float(row.get('Total concentration') or 0)
-        conc_per_cell = (csv_conc / csv_total) if csv_total else 2615.887751
-        est_conc = n * conc_per_cell
+        csv_conc = max(0.0, _finite_csv_num(row.get('Total concentration'), 0.0))
+        if csv_total > 0 and csv_conc > 0:
+            est_conc = n * (csv_conc / csv_total)
+            est_detail = f'est. {est_conc:.2e}/mL vs FL-only CSV {csv_conc:.2e}/mL, N_FL={csv_total}'
+        else:
+            est_detail = f'est. concentration refused (csv_total={csv_total}, FL-only CSV {csv_conc:.2e}/mL)'
         warnings.append(
             f'{sample} (ID {row.get("Count ID")}): FL-based count mode (no Brightfield objects in Cloud.json); '
-            f'segmented n={n} total cells from BF TIFF (est. {est_conc:.2e}/mL vs FL-only CSV {csv_conc:.2e}/mL, N_FL={csv_total})'
+            f'segmented n={n} total cells from BF TIFF ({est_detail})'
         )
     elif csv_total and csv_total != n:
         warnings.append(f'{sample} (ID {row.get("Count ID")}): CSV total ({csv_total}) != Cloud.json ({n})')
@@ -408,7 +465,7 @@ def measure_read(prefix, channel='CFP', bleed_channel='GFP', bleed_mode='auto',
         object_source='BF_image_fallback' if bf_fallback else 'Cloud.json_BF',
         n_objects=n,
         n_nonclumped=n_nc,
-        aggregation_pct=round(agg_pct, 2),
+        aggregation_pct=round(agg_pct, 2) if math.isfinite(agg_pct) else float('nan'),
         excitation=exc,
         bg_primary=round(gbg_pri, 2),
         bg_bleed=round(gbg_bld, 2) if not math.isnan(gbg_bld) else float('nan'),
@@ -416,8 +473,8 @@ def measure_read(prefix, channel='CFP', bleed_channel='GFP', bleed_mode='auto',
         inst_pct=inst_pct_val,
         recount_pos=k_re,
         recount_pct=round(100.0 * k_re / n, 2) if n else float('nan'),
-        recount_ci_lo=round(ci_lo, 2),
-        recount_ci_hi=round(ci_hi, 2),
+        recount_ci_lo=round(ci_lo, 2) if math.isfinite(ci_lo) else float('nan'),
+        recount_ci_hi=round(ci_hi, 2) if math.isfinite(ci_hi) else float('nan'),
         recount_strict_pos=k_strict,
         recount_strict_pct=round(100.0 * k_strict / n, 2) if n else float('nan'),
         recount_refl_pct=round(100.0 * refl, 2),
@@ -430,7 +487,8 @@ def measure_read(prefix, channel='CFP', bleed_channel='GFP', bleed_mode='auto',
         gate_sd=round(gate_sd, 3),
         gate_threshold=round(gate_val, 3),
         k_sigma=k_sigma,
-        source_prefix=prefix,
+        source_prefix=os.path.basename(prefix),
+        _flat_threshold=flat_thresh,
     )
     diag = dict(
         sample=sample, group=group, count_id=row.get('Count ID'),
@@ -459,7 +517,7 @@ def summarize_groups(reads):
         lo, hi = wilson(k_re, n_tot)
         p_re = k_re / n_tot if n_tot else float('nan')
         if any(r.get('object_source') == 'BF_image_fallback' for r in rs):
-            inst_pct_g = round(float(np.mean([r['inst_pct'] for r in rs])), 2) if rs else float('nan')
+            inst_pct_g = round(float(np.nanmean([r['inst_pct'] for r in rs])), 2) if rs else float('nan')
         else:
             inst_pct_g = round(100.0 * k_inst / n_tot, 2) if n_tot else float('nan')
         groups.append(dict(
@@ -469,13 +527,13 @@ def summarize_groups(reads):
             n_objects=n_tot,
             inst_pooled_pct=inst_pct_g,
             recount_pooled_pct=round(100.0 * p_re, 2) if n_tot else float('nan'),
-            recount_ci_lo=round(lo, 2),
-            recount_ci_hi=round(hi, 2),
+            recount_ci_lo=round(lo, 2) if math.isfinite(lo) else float('nan'),
+            recount_ci_hi=round(hi, 2) if math.isfinite(hi) else float('nan'),
             recount_strict_pct=round(100.0 * k_strict / n_tot, 2) if n_tot else float('nan'),
-            recount_refl_pct=round(refl_pooled, 2),
+            recount_refl_pct=round(refl_pooled, 2) if math.isfinite(refl_pooled) else float('nan'),
             recount_nonclumped_pct=round(100.0 * k_re_nc / n_nc, 2) if n_nc else float('nan'),
             poisson_moi=round(poisson_moi(p_re), 3) if n_tot else float('nan'),
-            poisson_moi_refl=round(poisson_moi(refl_pooled / 100.0), 3) if n_tot else float('nan'),
+            poisson_moi_refl=round(poisson_moi(refl_pooled / 100.0), 3) if (n_tot and math.isfinite(refl_pooled)) else float('nan'),
         ))
     return groups
 
@@ -496,8 +554,8 @@ def make_plots(reads, groups, diags, outdir, channel='CFP', bleed_channel='GFP',
     inst_vals = [g['inst_pooled_pct'] for g in groups]
     rec_vals = [g['recount_pooled_pct'] for g in groups]
     refl_vals = [g['recount_refl_pct'] for g in groups]
-    err_lo = [g['recount_pooled_pct'] - g['recount_ci_lo'] for g in groups]
-    err_hi = [g['recount_ci_hi'] - g['recount_pooled_pct'] for g in groups]
+    err_lo = [max(0.0, g['recount_pooled_pct'] - g['recount_ci_lo']) for g in groups]
+    err_hi = [max(0.0, g['recount_ci_hi'] - g['recount_pooled_pct']) for g in groups]
 
     ax.bar(x - w, inst_vals, width=w, color=SKY, label='Instrument call')
     ax.bar(x, rec_vals, width=w, color=BLUE, label=f'Recount ({k_sigma:g} SD)')
@@ -513,7 +571,8 @@ def make_plots(reads, groups, diags, outdir, channel='CFP', bleed_channel='GFP',
     ax.set_xticks(x)
     ax.set_xticklabels([g['group'].replace('_', '-') for g in groups])
     ax.set_ylabel(f'{channel}+ (%)')
-    ymax = max(inst_vals + rec_vals + refl_vals + [20])
+    finite_vals = [v for v in (inst_vals + rec_vals + refl_vals) if math.isfinite(v)]
+    ymax = max(finite_vals + [20])
     ax.set_ylim(0, 120 if ymax > 80 else min(108, ymax * 1.25))
     ax.set_yticks([0, 20, 40, 60, 80, 100])
     ax.yaxis.grid(True, color=labstyle.RULE, lw=0.4)
@@ -533,10 +592,10 @@ def make_plots(reads, groups, diags, outdir, channel='CFP', bleed_channel='GFP',
     n_reads = len(diags)
     ncols = 2 if n_reads == 4 else min(4, n_reads)
     nrows = math.ceil(n_reads / ncols)
-    fig, axes = plt.subplots(nrows, ncols, figsize=(min(7.2, max(2.8, 2.5 * ncols)), min(8.8, 2.2 * nrows)), squeeze=False)
+    fig, axes = plt.subplots(nrows, ncols, figsize=(min(7.0, max(2.8, 2.4 * ncols)), min(8.6, 2.15 * nrows)), squeeze=False)
     for idx, d in enumerate(diags):
         ax = axes[idx // ncols][idx % ncols]
-        if d['use_bleed']:
+        if d['use_bleed'] and len(d['net_bld']):
             neg = ~d['pos']
             ax.scatter(d['net_bld'][neg], d['net_pri'][neg], s=2.5, alpha=0.35, color=GREY, rasterized=True)
             ax.scatter(d['net_bld'][d['pos']], d['net_pri'][d['pos']], s=3.0, alpha=0.45, color=BLUE, rasterized=True)
@@ -547,16 +606,19 @@ def make_plots(reads, groups, diags, outdir, channel='CFP', bleed_channel='GFP',
             ax.set_ylabel(f'Net {channel}')
             ax.set_xlim(np.percentile(d['net_bld'], 0.5) - 1, np.percentile(d['net_bld'], 99) + 2)
             ax.set_ylim(np.percentile(d['net_pri'], 0.5) - 2, np.percentile(d['net_pri'], 99) + 4)
-        else:
+        elif len(d['net_pri']):
             vals = d['net_pri']
             lo, hi = np.percentile(vals, [0.5, 99.0])
+            if hi <= lo:
+                hi = lo + 1.0
             ax.hist(vals, bins=np.linspace(lo, hi, 45), color=SKY, edgecolor='white', lw=0.3)
             ax.axvline(d['mode'], color=INK, lw=0.7, ls='--')
             ax.axvline(d['mode'] + d['k_sigma'] * d['sd'], color=GATE, lw=0.9)
             ax.set_xlabel(f'Net {channel}')
             ax.set_ylabel('Cells')
+        pos_pct = 100.0 * float(d['pos'].mean()) if len(d['pos']) else 0.0
         ax.set_title(
-            f"ID {d['count_id']} {d['group']} ({100*d['pos'].mean():.0f}/{d['refl_pct']:.0f}%)",
+            f"ID {d['count_id']} {d['group']} ({pos_pct:.0f}/{d['refl_pct']:.0f}%)",
             fontsize=7, loc='left', pad=3,
         )
     for idx in range(n_reads, nrows * ncols):
@@ -577,15 +639,15 @@ def record(rec, reads, groups, flat):
     rec.control('non_fluorescent_control', False)       # the export cannot show whether one was read
     for r in reads:
         name = f"read {r['count_id']} {r['sample']}"
+        thresh = r.get('_flat_threshold', flat)
         rec.check('cells_counted', 'pass' if r['n_objects'] >= 100 else 'flagged', sample=name, detail='at least 100')
         rec.check('objects_from_instrument', 'pass' if r['object_source'] == 'Cloud.json_BF' else 'flagged', sample=name)
-        rec.check('channel_image_signal', 'flagged' if r['bg_primary'] < flat else 'pass', sample=name)
+        rec.check('channel_image_signal', 'flagged' if r['bg_primary'] < thresh else 'pass', sample=name)
     for g in groups:
         redrawn = any(r['object_source'] != 'Cloud.json_BF' for r in reads if r['group'] == g['group'])
-        # the reflected-mode percentage stays in the CSV: it is an estimate that can be far off when the negative
-        # peak is narrow, and the envelope has no field to say so
         rec.metric('positive_objects', g['recount_pooled_pct'], '%', sample=f"group {g['group']}", denominator=g['n_objects'],
-                   claim='estimate' if redrawn else 'verified')
+                   claim='estimate' if redrawn else 'verified',
+                   missing=['counted objects'] if g['n_objects'] <= 0 else ())
     rec.table('recount_reads.csv')
     rec.table('recount_groups.csv', 'grouped')
 
@@ -594,7 +656,7 @@ def run(paths, channel='CFP', bleed_channel='GFP', bleed_mode='auto', bleed_rege
         group_regex=None, k_sigma=3.0, outdir='image_recount_out', make_plot=True):
     prefixes = find_exports(paths)
     if not prefixes:
-        raise SystemExit('No Countess exports (CSV + Cloud.json) found in given paths.')
+        raise SkillError('NOT_FOUND', 'No Countess exports (CSV + Cloud.json) found in given paths.')
 
     if group_regex:
         rx = re.compile(group_regex)
@@ -624,26 +686,22 @@ def run(paths, channel='CFP', bleed_channel='GFP', bleed_mode='auto', bleed_rege
     for pre in prefixes:
         for f in (f'{pre}.csv', f'{pre}_Cloud.json', f'{pre}_{channel}.tiff'):
             rec.input(f)
-    with open(os.path.join(outdir, 'recount_reads.csv'), 'w', newline='') as fh:
-        w = csv.DictWriter(fh, fieldnames=list(reads[0].keys()))
-        w.writeheader()
-        w.writerows(reads)
-    with open(os.path.join(outdir, 'recount_groups.csv'), 'w', newline='') as fh:
-        w = csv.DictWriter(fh, fieldnames=list(groups[0].keys()))
-        w.writeheader()
-        w.writerows(groups)
-    summary = dict(
-        channel=channel, bleed_channel=bleed_channel, bleed_mode=bleed_mode,
-        k_sigma=k_sigma, n_reads=len(reads), warnings=warnings,
-        groups=groups, reads=[{**r, 'source_prefix': os.path.basename(r['source_prefix'])} for r in reads],
-    )
     record(rec, reads, groups, FLAT_BACKGROUND)
 
+    public_reads = [{k: v for k, v in r.items() if not k.startswith('_')} for r in reads]
+    osi_run.write_safe_csv(os.path.join(outdir, 'recount_reads.csv'), public_reads, fieldnames=list(public_reads[0].keys()))
+    osi_run.write_safe_csv(os.path.join(outdir, 'recount_groups.csv'), groups, fieldnames=list(groups[0].keys()))
+    summary = dict(
+        channel=channel, bleed_channel=bleed_channel, bleed_mode=bleed_mode,
+        k_sigma=k_sigma, n_reads=len(public_reads), warnings=warnings,
+        groups=groups, reads=public_reads,
+    )
+
     if make_plot:
-        make_plots(reads, groups, diags, outdir, channel=channel, bleed_channel=bleed_channel, k_sigma=k_sigma)
+        make_plots(public_reads, groups, diags, outdir, channel=channel, bleed_channel=bleed_channel, k_sigma=k_sigma)
     rec.write(summary, 'recount_summary.json')
 
-    return reads, groups, warnings
+    return public_reads, groups, warnings
 
 
 def main():
