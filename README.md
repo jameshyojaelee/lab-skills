@@ -1,60 +1,31 @@
 # lab-skills
 
-Reusable, instrument-level analysis skills for wet-lab data.
-Each skill is a folder with a `SKILL.md` (when to use, inputs, steps, QC, how to report),
-a script, a config template, a worked example and notes on past pitfalls. The same files
-work for Claude Code, Codex, Gemini and people.
+Scripts and instructions for analyzing gels, qPCR, TapeStation runs and Countess counts. Run them yourself, or let Claude Code, Codex or Gemini run them for you.
 
 | Skill | What it does |
 | --- | --- |
-| [`gel-quant`](skills/gel-quant/SKILL.md) | Gel band quantification: band areas, step and overall ligation efficiency, relative amounts, pmol from standards, clipping bounds |
-| [`qpcr-quant`](skills/qpcr-quant/SKILL.md) | Absolute qPCR: standard curve, Ct to copies, melt QC, single-bead wells with Poisson check, bulk copies per bead |
-| [`tapestation-qc`](skills/tapestation-qc/SKILL.md) | Agilent TapeStation: peak and region size, molarity, dimer fraction, warnings, ladder-sized traces, labelled gel |
-| [`library-quant`](skills/library-quant/SKILL.md) | qPCR library quant (KAPA-style): standard curve, size correction, dilution agreement, fluorometric comparison |
-| [`cell-count`](skills/cell-count/SKILL.md) | Countess 3 / 3 FL: concentration, viability, fluorescent % with CIs, replicate summary, seeding volumes |
-| [`lab-notebook-entry`](skills/lab-notebook-entry/SKILL.md) | Bare-minimum electronic notebook entries (destination from private config) |
-| [`slack-update`](skills/slack-update/SKILL.md) | Short team updates from notebook entries, posted only after approval |
+| [`gel-quant`](skills/gel-quant/SKILL.md) | Gel band areas, ligation efficiency, relative amounts, and pmol from standards |
+| [`qpcr-quant`](skills/qpcr-quant/SKILL.md) | Standard curve, Ct to copies, melt QC, and copies per bead |
+| [`tapestation-qc`](skills/tapestation-qc/SKILL.md) | Peak and region sizes, molarity, dimer fraction, and labelled gel images |
+| [`library-quant`](skills/library-quant/SKILL.md) | qPCR library quantification (KAPA-style) with size correction |
+| [`cell-count`](skills/cell-count/SKILL.md) | Countess 3 / 3 FL concentration, viability, fluorescent %, and seeding volumes |
+| [`lab-notebook-entry`](skills/lab-notebook-entry/SKILL.md) | Short electronic notebook entries |
+| [`slack-update`](skills/slack-update/SKILL.md) | Team updates from notebook entries, posted only after you approve them |
 
-All skills follow [`_shared/CONVENTIONS.md`](_shared/CONVENTIONS.md) for reporting and
-[`_shared/FIGURES.md`](_shared/FIGURES.md) for figures, drawn with `_shared/labstyle.py` (which checks the rules on save). Destinations such as notebook
-databases and chat channels live in a private config outside the repo ([`config/`](config/README.md)).
-
-## Layout
-
-```
-skills/<name>/
-  SKILL.md              instructions (agents read this first)
-  scripts/              runnable code, config-driven
-  configs/template.yaml start here for a new experiment
-  examples/<expt>/      real config + data + expected output
-  references/           method.md (why), lessons.md (pitfalls from past runs)
-scripts/link_skills.sh  symlink skills into agent skill folders
-tests/                  tests on synthetic data with known answers
-_shared/CONVENTIONS.md  reporting rules all skills follow
-_shared/FIGURES.md      figure rules; _shared/labstyle.py implements and checks them
-config/                 how private destinations are configured (example only)
-```
+Each `SKILL.md` lists the inputs, steps and QC checks. The analysis skills also have worked examples and notes on past mistakes.
 
 ## Setup
 
-```
+```bash
 pip install -r requirements.txt
 python3 tests/test_skills.py        # or: python3 -m pytest -q tests
 ```
 
-## Use from agents
-
-Link each skill into the tools' skill folders so every tool reads this one copy:
-
-```
-scripts/link_skills.sh            # ~/.claude/skills, ~/.codex/skills, ~/.agents/skills
-```
-
-Agents without skill support: point them at `AGENTS.md`.
-
 ## Quick start
 
-```
+Copy a config template next to your data, edit it, and run the script:
+
+```bash
 cp skills/gel-quant/configs/template.yaml /path/to/gel/config.yaml   # edit lanes, bands, metrics
 python3 skills/gel-quant/scripts/gel_quant.py /path/to/gel/config.yaml
 
@@ -62,8 +33,14 @@ cp skills/qpcr-quant/configs/template.yaml /path/to/run/config.yaml  # edit plat
 python3 skills/qpcr-quant/scripts/qpcr_quant.py /path/to/run/config.yaml --export run.xls
 ```
 
+## Use with an AI assistant
+
+```bash
+scripts/link_skills.sh            # links into ~/.claude/skills, ~/.codex/skills, ~/.agents/skills
+```
+
+For assistants without skill folders, point them at [`AGENTS.md`](AGENTS.md). Notebook and chat destinations go in a private config file outside this repository; see [`config/README.md`](config/README.md).
+
 ## Contributing
 
-After a new experiment: add lessons to `references/lessons.md`, add a worked example under
-`examples/` with its expected output, and extend `tests/`. Keep experiment-specific values in
-configs kept outside this repo; examples here use generic or synthetic data.
+After a new experiment, add what you learned to the skill's `references/lessons.md`, add a worked example under `examples/` with its expected output, and extend `tests/`. Use generic or synthetic data, and keep your own experiment's values in a config outside the repository. Follow the shared [reporting](_shared/CONVENTIONS.md) and [figure](_shared/FIGURES.md) rules.
