@@ -548,7 +548,10 @@ def test_p1_1_qpcr_quant_control_details_nonneg_per_bead_early_ntc_and_3_dilutio
     ref_wells = first_bulk['dilutions'][-1]['wells']
     while len(first_bulk['dilutions']) < 3:
         next_fold = first_bulk['dilutions'][-1]['fold'] * 10
-        first_bulk['dilutions'].append({'fold': next_fold, 'wells': ref_wells})
+        first_bulk['dilutions'].append({
+            'fold': next_fold,
+            'wells': list(ref_wells) if isinstance(ref_wells, list) else str(ref_wells),
+        })
     cfg3_p = tmp_path / 'q3dil.yaml'
     cfg3_p.write_text(yaml.safe_dump(cfg3), encoding='utf-8')
     out3 = tmp_path / 'out_3dil'
@@ -830,12 +833,32 @@ def test_p1_6_osi_run_fifo_nofollow_labstyle_grandparent_symlink_yaml_bomb_and_d
         labstyle._atomic_write_file(str(sym_gp / 'child' / 'escaped.txt'), lambda p: open(p, 'w').write('x'))
     assert not (real_gp / 'child' / 'escaped.txt').exists()
 
-    # 3. YAML alias bomb (exponential anchor expansion > 50,000 nodes) fails closed
-    bomb_lines = ['a0: [1, 2, 3, 4, 5, 6, 7, 8]']
-    for i in range(1, 8):
-        prev = f'a{i - 1}'
-        bomb_lines.append(f'a{i}: [*{prev}, *{prev}, *{prev}, *{prev}]')
-    assert_skill_error('INVALID_ARGUMENT', osi_run.parse_strict_yaml, '\n'.join(bomb_lines), 'bomb.yaml')
+    # 3. YAML billion-laughs / anchored alias bombs (5-level 10^5, 9-level 10^9, recursive cycle, merge key, and >50k literal nodes) all fail closed!
+    billion_5 = '\n'.join([
+        "a: &a ['x', 'x', 'x', 'x', 'x', 'x', 'x', 'x', 'x', 'x']",
+        'b: &b [*a, *a, *a, *a, *a, *a, *a, *a, *a, *a]',
+        'c: &c [*b, *b, *b, *b, *b, *b, *b, *b, *b, *b]',
+        'd: &d [*c, *c, *c, *c, *c, *c, *c, *c, *c, *c]',
+        'e: &e [*d, *d, *d, *d, *d, *d, *d, *d, *d, *d]',
+    ])
+    assert_skill_error('INVALID_ARGUMENT', osi_run.parse_strict_yaml, billion_5, 'billion5.yaml')
+
+    billion_9 = '\n'.join([
+        billion_5,
+        'f: &f [*e, *e, *e, *e, *e, *e, *e, *e, *e, *e]',
+        'g: &g [*f, *f, *f, *f, *f, *f, *f, *f, *f, *f]',
+        'h: &h [*g, *g, *g, *g, *g, *g, *g, *g, *g, *g]',
+        'i: &i [*h, *h, *h, *h, *h, *h, *h, *h, *h, *h]',
+    ])
+    assert_skill_error('INVALID_ARGUMENT', osi_run.parse_strict_yaml, billion_9, 'billion9.yaml')
+
+    # Recursive self-referential anchor & merge key also fail closed
+    assert_skill_error('INVALID_ARGUMENT', osi_run.parse_strict_yaml, 'a: &a [*a]\n', 'cycle.yaml')
+    assert_skill_error('INVALID_ARGUMENT', osi_run.parse_strict_yaml, 'base: &base {k: 1}\nchild: {<<: *base}\n', 'merge.yaml')
+
+    # Literal unanchored >50,000-node YAML also fails closed on node budget
+    huge_literal = 'items: [' + ','.join('1' for _ in range(osi_run.MAX_YAML_NODES + 5)) + ']\n'
+    assert_skill_error('INVALID_ARGUMENT', osi_run.parse_strict_yaml, huge_literal, 'huge.yaml')
 
     # 4. R6a: check_design rejects 2-node technicalRepOf cycle, excluded technicalRepOf target, and uncrossed 'crossed'
     cycle_design = {

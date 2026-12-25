@@ -378,13 +378,60 @@ def strict_json_loads(raw):
 class _StrictYamlLoader(yaml.SafeLoader):
     def __init__(self, stream):
         super().__init__(stream)
+        self._composed_node_count = 0
         self._constructed_node_count = 0
+
+    def compose_node(self, parent, index):
+        if self.check_event(yaml.AliasEvent):
+            raise SkillError('INVALID_ARGUMENT', 'YAML aliases (*anchor) are forbidden')
+        event = self.peek_event()
+        if getattr(event, 'anchor', None) is not None:
+            raise SkillError('INVALID_ARGUMENT', f'YAML anchors (&{event.anchor}) are forbidden')
+        self._composed_node_count += 1
+        if self._composed_node_count > MAX_YAML_NODES:
+            raise SkillError('INVALID_ARGUMENT', f'YAML node count exceeded limit ({MAX_YAML_NODES})')
+        return super().compose_node(parent, index)
 
     def construct_object(self, node, deep=False):
         self._constructed_node_count += 1
         if self._constructed_node_count > MAX_YAML_NODES:
             raise SkillError('INVALID_ARGUMENT', f'YAML node/alias expansion exceeded limit ({MAX_YAML_NODES})')
         return super().construct_object(node, deep=deep)
+
+
+def _verify_yaml_tree_budget(root, limit=MAX_YAML_NODES):
+    """Defense-in-depth check ensuring parsed YAML has no reference cycles and <= limit total expanded nodes."""
+    count = 0
+    # Stack entries: (obj, entering_bool)
+    active_ids = set()
+    stack = [(root, True)]
+    while stack:
+        obj, entering = stack.pop()
+        if not entering:
+            active_ids.discard(id(obj))
+            continue
+        count += 1
+        if count > limit:
+            raise SkillError('INVALID_ARGUMENT', f'YAML expanded node count exceeded limit ({limit})')
+        if isinstance(obj, dict):
+            oid = id(obj)
+            if oid in active_ids:
+                raise SkillError('INVALID_ARGUMENT', 'YAML reference cycle detected')
+            active_ids.add(oid)
+            stack.append((obj, False))
+            for k, v in obj.items():
+                count += 1
+                if count > limit:
+                    raise SkillError('INVALID_ARGUMENT', f'YAML expanded node count exceeded limit ({limit})')
+                stack.append((v, True))
+        elif isinstance(obj, (list, tuple)):
+            oid = id(obj)
+            if oid in active_ids:
+                raise SkillError('INVALID_ARGUMENT', 'YAML reference cycle detected')
+            active_ids.add(oid)
+            stack.append((obj, False))
+            for item in obj:
+                stack.append((item, True))
 
 
 def _construct_strict_yaml_mapping(loader, node, deep=False):
@@ -404,7 +451,7 @@ _StrictYamlLoader.add_constructor(yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG
 
 
 def parse_strict_yaml(text, source_name='config.yaml'):
-    """Parse YAML config strictly: bounded size/aliases, top-level mapping, no duplicate or non-string keys."""
+    """Parse YAML config strictly: bounded size, no anchors/aliases, top-level mapping, no duplicate keys."""
     if isinstance(text, (bytes, bytearray)):
         if len(text) > MAX_YAML_BYTES:
             raise SkillError('INVALID_ARGUMENT', f'{source_name}: YAML size exceeds {MAX_YAML_BYTES} bytes')
@@ -419,6 +466,7 @@ def parse_strict_yaml(text, source_name='config.yaml'):
         raise SkillError('INVALID_ARGUMENT', f'{source_name}: malformed YAML syntax ({first_line})') from None
     if not isinstance(doc, dict):
         raise SkillError('INVALID_ARGUMENT', f'{source_name}: top-level YAML document must be a mapping')
+    _verify_yaml_tree_budget(doc, MAX_YAML_NODES)
     return doc
 
 
