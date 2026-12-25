@@ -30,6 +30,7 @@ Security and integrity invariants:
 import argparse
 import csv
 import datetime
+import fcntl
 import hashlib
 import io
 import json
@@ -61,6 +62,7 @@ MAX_HANDOFF_BYTES = 512 * 1024 * 1024
 MAX_PNG_BYTES = 64 * 1024 * 1024
 MAX_PNG_PIXELS = 67_108_864
 MAX_ENVELOPE_BYTES = 8 * 1024 * 1024
+MAX_SAFE_INT = (1 << 53) - 1
 
 PRIVACY_TIERS = ('summary_only', 'strict_offline')
 
@@ -168,12 +170,17 @@ NON_FINITE_TOKENS = frozenset({
     'infinity', '+infinity', '-infinity',
 })
 
-# Path patterns matching osi-core has_absolute + common OS path forms
+# Path patterns matching osi-core has_absolute + common OS path forms (including |, <, {, = delimiters)
 _PATH_TOKEN_RE = re.compile(
-    r'(?i)(?:file:[^\s,;"\']+|\\\\[^\s,;"\']+|[A-Za-z]:[\\/][^\s,;"\']+|~/[^\s,;"\']*)'
+    r'(?i)(?:file:[^\s,;"\'<>{}|)\]]+|\\\\[^\s,;"\'<>{}|)\]]+|[A-Za-z]:[\\/][^\s,;"\'<>{}|)\]]+|~/[^\s,;"\'<>{}|)\]]*)'
 )
 _POSIX_ABS_RE = re.compile(
-    r'(?:(?<=^)|(?<=[\s=("\':,;\[]))/+(?:\[REDACTED_PATH\]|[A-Za-z0-9_.~-][^\s,;"\'\)\]]*)'
+    r'(?:(?<=^)|(?<=[\s=("\':,;\[|<{]))/+(?:'
+    r'\[REDACTED_PATH\]'
+    r'|(?:Users|home|var|private|tmp|etc|opt|mnt|Volumes|gpfs|scratch|Library|root|proc|sys|dev)'
+    r'(?:/[^\s,;"\'<>{}|)\]]*)?(?=$|[\s,;"\'<>{}|)\]])'
+    r'|[A-Za-z0-9_.~-]+/[^\s,;"\'<>{}|)\]]+'
+    r')'
 )
 
 QC_OVERRIDE_TAG = '#qc_override=allow_failed_qc'
@@ -276,6 +283,10 @@ def canonical_json_rfc8785(obj):
     if isinstance(obj, bool):
         return 'true' if obj else 'false'
     if isinstance(obj, int):
+        if abs(obj) > MAX_SAFE_INT:
+            raise ValueError(
+                f'integer {obj} outside IEEE-754 safe range ±(2^53 - 1) is forbidden in RFC 8785 canonical JSON'
+            )
         return str(obj)
     if isinstance(obj, float):
         return _format_jcs_float(obj)
@@ -304,7 +315,7 @@ def canonical_sha256(obj):
 
 # ------------------------------------------------------------------ Path & privacy helpers
 def has_absolute_path_in_str(s):
-    """Exact mirror of osi-core/src/handoff.rs::has_absolute on a string value."""
+    """Superset of osi-core/src/handoff.rs::has_absolute that also detects |, <, {, = delimited host paths."""
     if '\\' in s:
         return True
     for w in s.split():
@@ -315,7 +326,17 @@ def has_absolute_path_in_str(s):
             or w[:5].lower() == 'file:'
         ):
             return True
-    return False
+    return (_PATH_TOKEN_RE.search(s) is not None) or (_POSIX_ABS_RE.search(s) is not None)
+
+
+def _csv_cell_has_path_leak(cell):
+    """Detect host path leaks in CSV cells without falsely flagging scientific units like 'cells /mL'."""
+    if '\\' in cell:
+        return True
+    for w in cell.split():
+        if w.startswith('~/') or w[1:3] == ':/' or w[:5].lower() == 'file:':
+            return True
+    return (_PATH_TOKEN_RE.search(cell) is not None) or (_POSIX_ABS_RE.search(cell) is not None)
 
 
 def has_absolute_path(value):
@@ -377,8 +398,9 @@ def _ensure_dir_0700(path, *, chmod_existing=False):
 
 
 def _fsync_dir(path):
+    flags = os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0) | getattr(os, 'O_NOFOLLOW', 0)
     try:
-        fd = os.open(path, os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0))
+        fd = os.open(path, flags)
     except OSError:
         return
     try:
@@ -503,20 +525,42 @@ def sanitize_png_bytes(raw_bytes, max_bytes=MAX_PNG_BYTES):
 def _check_non_finite_csv_cell(cell, row_idx, col_idx):
     if cell is None:
         return
-    s = str(cell).strip().lower()
-    if s in NON_FINITE_TOKENS:
+    s = str(cell).strip()
+    if not s:
+        return
+    if s.lower() in NON_FINITE_TOKENS:
         raise SkillError(
             'INVALID_ARGUMENT',
             f'non-finite numeric token {cell!r} at CSV row {row_idx}, col {col_idx} is forbidden',
         )
+    if osi_run.PLAIN_FINITE_NUM_RE.fullmatch(s):
+        try:
+            val = float(s)
+        except (ValueError, OverflowError):
+            val = float('inf')
+        if not math.isfinite(val):
+            raise SkillError(
+                'INVALID_ARGUMENT',
+                f'overflowing non-finite numeric token {cell!r} at CSV row {row_idx}, col {col_idx} is forbidden',
+            )
+
+
+def _compile_sample_anonymizer(name_map):
+    """Compile a longest-first ASCII-alphanumeric-boundary regex for multi-char sample names."""
+    multi_keys = sorted((k for k in name_map if isinstance(k, str) and len(k) >= 2), key=len, reverse=True)
+    if not multi_keys:
+        return None
+    pattern = '|'.join(f'(?<![A-Za-z0-9]){re.escape(k)}(?![A-Za-z0-9])' for k in multi_keys)
+    return re.compile(pattern)
 
 
 def sanitize_csv_bytes(raw_bytes, *, privacy_tier='summary_only', sample_name_to_handle=None, anonymize_samples=False):
     """Sanitize a CSV table for `osi.table/1`:
       - Decode UTF-8 / Windows-1252 strictly
-      - Refuse literal NaN/Inf/Infinity tokens
+      - Refuse literal NaN/Inf/Infinity and IEEE-754 overflowing numeric tokens (e.g. 1e999)
       - Redact host/absolute/home/Windows/file: paths (`summary_only` / `strict_offline`)
-      - Optionally replace known raw sample names with anonymous handles (`strict_offline` or `anonymize_samples`)
+      - Replace known raw sample names with anonymous handles across headers & substrings
+        (`strict_offline` or `anonymize_samples`)
       - Neutralize spreadsheet formula triggers on all headers and cells via `osi_run.safe_csv_cell`
     Returns clean UTF-8 LF bytes.
     """
@@ -535,6 +579,7 @@ def sanitize_csv_bytes(raw_bytes, *, privacy_tier='summary_only', sample_name_to
 
     should_anon = anonymize_samples or (privacy_tier == 'strict_offline')
     name_map = dict(sample_name_to_handle or {}) if should_anon else {}
+    anon_re = _compile_sample_anonymizer(name_map) if name_map else None
 
     out_buf = io.StringIO()
     writer = csv.writer(out_buf, lineterminator='\n')
@@ -543,8 +588,11 @@ def sanitize_csv_bytes(raw_bytes, *, privacy_tier='summary_only', sample_name_to
         for c_idx, cell in enumerate(row):
             _check_non_finite_csv_cell(cell, r_idx, c_idx)
             val = cell
-            if r_idx > 0 and name_map and val in name_map:
-                val = name_map[val]
+            if name_map:
+                if val in name_map and (r_idx > 0 or len(val) >= 2):
+                    val = name_map[val]
+                elif anon_re is not None:
+                    val = anon_re.sub(lambda m: name_map[m.group(0)], val)
             val = redact_paths_in_text(val)
             val = osi_run.safe_csv_cell(val)
             clean_row.append(val)
@@ -553,7 +601,7 @@ def sanitize_csv_bytes(raw_bytes, *, privacy_tier='summary_only', sample_name_to
 
 
 def _verify_csv_payload_safety(raw_bytes):
-    """Verify an exported `osi.table/1` CSV has no NULs, no NaN/Inf tokens, no absolute paths,
+    """Verify an exported `osi.table/1` CSV has no NULs, no NaN/Inf/overflow tokens, no host paths,
     and no unescaped spreadsheet formula triggers."""
     try:
         text = raw_bytes.decode('utf-8')
@@ -565,7 +613,7 @@ def _verify_csv_payload_safety(raw_bytes):
     for r_idx, row in enumerate(reader):
         for c_idx, cell in enumerate(row):
             _check_non_finite_csv_cell(cell, r_idx, c_idx)
-            if has_absolute_path_in_str(cell) or _PATH_TOKEN_RE.search(cell) or _POSIX_ABS_RE.search(cell):
+            if _csv_cell_has_path_leak(cell):
                 raise SkillError(
                     'PRIVACY_VIOLATION',
                     f'osi.table/1 payload leaks a host path at row {r_idx}, col {c_idx}',
@@ -708,8 +756,8 @@ def validate_handoff_envelope(doc):
         um = cal['umPerPx']
         if um is not None and (not osi_run._is_real_number(um) or um <= 0):
             fail('calibration.umPerPx must be a positive finite number or null')
-        if cal['status'] == 'measured' and um is None:
-            fail('calibration.status=measured requires positive umPerPx')
+        if cal['status'] in ('measured', 'bound') and um is None:
+            fail(f'calibration.status={cal["status"]} requires positive umPerPx')
         if cal['status'] == 'refused' and um is not None:
             fail('calibration.status=refused requires umPerPx=null')
         for dim_k in ('renderedWidthPx', 'renderedHeightPx'):
@@ -781,7 +829,7 @@ def _load_design_v1(design_arg):
     return design_doc, info, digest
 
 
-def _format_design_ref(info, design_sha256=None):
+def _format_design_ref(info, design_sha256=None, *, scope='validated_design_v1'):
     """Encode design.v1 unit metadata into a path-free `provenance.designRef` string."""
     parts = [
         'design.v1',
@@ -790,6 +838,7 @@ def _format_design_ref(info, design_sha256=None):
         f'source={info["source"]}',
         f'nUnits={info["nUnits"]}',
         f'nSamples={info["nSamples"]}',
+        f'scope={scope}',
     ]
     if design_sha256:
         parts.append(f'sha256={design_sha256}')
@@ -797,6 +846,31 @@ def _format_design_ref(info, design_sha256=None):
     if has_absolute_path_in_str(ref):
         raise SkillError('PRIVACY_VIOLATION', 'designRef contains a disallowed path fragment')
     return ref
+
+
+def _validate_summary_design_block(sd):
+    """Strictly validate a summary.json['design'] block (closed schema, coherent counts)."""
+    if not isinstance(sd, dict):
+        raise SkillError('INVALID_ARGUMENT', 'summary.json design must be an object or null')
+    if 'samples' in sd:
+        return _load_design_v1(sd)
+    req_d = {'experimentalUnit', 'unitVsCondition', 'source', 'nUnits', 'nSamples'}
+    if set(sd.keys()) != req_d:
+        raise SkillError(
+            'INVALID_ARGUMENT',
+            f'summary.json design keys invalid: expected {sorted(req_d)}, got {sorted(sd.keys())}',
+        )
+    if not isinstance(sd['experimentalUnit'], str) or not osi_run.ID_RE.fullmatch(sd['experimentalUnit']):
+        raise SkillError('INVALID_ARGUMENT', 'summary.json design.experimentalUnit invalid')
+    if sd['unitVsCondition'] not in ('nested', 'crossed'):
+        raise SkillError('INVALID_ARGUMENT', 'summary.json design.unitVsCondition must be nested or crossed')
+    if sd['source'] not in ('user_confirmed', 'inferred_from_filename'):
+        raise SkillError('INVALID_ARGUMENT', 'summary.json design.source invalid')
+    if not osi_run._is_int(sd['nUnits']) or sd['nUnits'] < 1:
+        raise SkillError('INVALID_ARGUMENT', 'summary.json design.nUnits must be an integer >= 1')
+    if not osi_run._is_int(sd['nSamples']) or sd['nSamples'] < sd['nUnits']:
+        raise SkillError('INVALID_ARGUMENT', 'summary.json design.nSamples must be an integer >= nUnits')
+    return None, sd, None
 
 
 def _load_run_context(run_dir, *, design=None):
@@ -887,19 +961,13 @@ def _load_run_context(run_dir, *, design=None):
                 design_doc, d_info, d_sha = _load_design_v1(dpath)
                 design_ref = _format_design_ref(d_info, d_sha)
                 break
-        if design_ref is None and summary_doc and isinstance(summary_doc.get('design'), dict):
-            sd = summary_doc['design']
-            req_d = {'experimentalUnit', 'unitVsCondition', 'source', 'nUnits', 'nSamples'}
-            if req_d <= set(sd.keys()):
-                if (
-                    isinstance(sd['experimentalUnit'], str)
-                    and osi_run.ID_RE.fullmatch(sd['experimentalUnit'])
-                    and sd['unitVsCondition'] in ('nested', 'crossed')
-                    and sd['source'] in ('user_confirmed', 'inferred_from_filename')
-                    and osi_run._is_int(sd['nUnits']) and sd['nUnits'] >= 1
-                    and osi_run._is_int(sd['nSamples']) and sd['nSamples'] >= 1
-                ):
-                    design_ref = _format_design_ref(sd)
+        if design_ref is None and summary_doc and summary_doc.get('design') is not None:
+            sd_doc, sd_info, sd_sha = _validate_summary_design_block(summary_doc['design'])
+            if sd_doc is not None:
+                design_doc = sd_doc
+                design_ref = _format_design_ref(sd_info, sd_sha, scope='validated_design_v1')
+            else:
+                design_ref = _format_design_ref(sd_info, scope='summary_only')
 
     # Discover regular top-level CSV and PNG artifacts (refusing any symlinks/FIFOs in run_dir)
     discovered_tables = []
@@ -1014,15 +1082,36 @@ def _now_rfc3339_utc():
     return datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
 
 
+def _open_publish_lock(parent_dir):
+    """Open sibling `.handoff-publish.lock` via O_NOFOLLOW | O_NONBLOCK and verify S_ISREG."""
+    lock_path = os.path.join(parent_dir, '.handoff-publish.lock')
+    flags = os.O_RDWR | os.O_CREAT | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0)
+    try:
+        fd = os.open(lock_path, flags, 0o600)
+    except OSError as exc:
+        raise SkillError('INVALID_ARGUMENT', f'cannot open handoff publish lock: {exc.strerror or exc}') from None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise SkillError('INVALID_ARGUMENT', 'refusing non-regular handoff publish lock')
+        try:
+            os.fchmod(fd, 0o600)
+        except OSError:
+            pass
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
 def _publish_bundle_atomic(bundle_dir, envelope_doc, file_name, payload_bytes):
-    """Atomically publish an immutable 0700/0600 `osi-handoff-v2` bundle directory."""
+    """Atomically publish an immutable 0700/0600 `osi-handoff-v2` bundle directory under flock."""
     dest = osi_run.check_no_symlink_ancestors(bundle_dir)
     if os.path.lexists(dest):
         raise SkillError('INVALID_ARGUMENT', f'immutable handoff destination already exists: {os.path.basename(dest)}')
 
-    parent = os.path.dirname(dest)
-    if parent:
-        _ensure_dir_0700(parent)
+    parent = os.path.dirname(dest) or '.'
+    _ensure_dir_0700(parent)
 
     envelope_bytes = canonical_json_bytes(envelope_doc)
     stage = os.path.join(parent, f'.handoff-stage-{secrets.token_hex(8)}')
@@ -1045,11 +1134,18 @@ def _publish_bundle_atomic(bundle_dir, envelope_doc, file_name, payload_bytes):
         _fsync_dir(receipts_dir)
         _fsync_dir(stage)
 
-        if os.path.lexists(dest):
-            raise SkillError('INVALID_ARGUMENT', f'immutable handoff destination already exists: {os.path.basename(dest)}')
-        os.rename(stage, dest)
-        if parent:
+        lock_fd = _open_publish_lock(parent)
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX)
+            if os.path.lexists(dest):
+                raise SkillError('INVALID_ARGUMENT', f'immutable handoff destination already exists: {os.path.basename(dest)}')
+            os.rename(stage, dest)
             _fsync_dir(parent)
+        finally:
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            finally:
+                os.close(lock_fd)
     except BaseException:
         if os.path.lexists(stage):
             shutil.rmtree(stage, ignore_errors=True)
@@ -1393,15 +1489,16 @@ def export_run_handoffs(
                 plan.append((pname, raw_bytes, 'osi.panel.png/1', 'image/png', to_app or DEFAULT_PANEL_CONSUMER))
 
     if include_design_bundle or payload_contract == 'osi.design/1':
-        if ctx['design_doc'] is None:
-            raise SkillError('NOT_FOUND', 'no design.v1 block available (pass --design or include design.v1.json in run_dir)')
-        plan.append((
-            'design.v1.json',
-            canonical_json_bytes(ctx['design_doc']),
-            'osi.design/1',
-            'application/json',
-            to_app or DEFAULT_TABLE_CONSUMER,
-        ))
+        if not any(c == 'osi.design/1' for _, _, c, _, _ in plan):
+            if ctx['design_doc'] is None:
+                raise SkillError('NOT_FOUND', 'no design.v1 block available (pass --design or include design.v1.json in run_dir)')
+            plan.append((
+                'design.v1.json',
+                canonical_json_bytes(ctx['design_doc']),
+                'osi.design/1',
+                'application/json',
+                to_app or DEFAULT_TABLE_CONSUMER,
+            ))
 
     if not plan:
         raise SkillError('NOT_FOUND', 'no exportable CSV tables or PNG figures found in run directory')
@@ -1601,6 +1698,12 @@ def verify_handoff_bundle(bundle_dir, *, expected_consumer=None, check_csv_safet
             except Exception as exc:
                 raise SkillError('HANDOFF_TAMPERED', f'invalid osi.design/1 payload: {exc}') from None
 
+    prov_run_id = env_doc['provenance'].get('runId', '')
+    qc_override_recorded = bool(
+        (isinstance(prov_run_id, str) and QC_OVERRIDE_TAG in prov_run_id)
+        or env_doc['label'].startswith(QC_OVERRIDE_LABEL_PREFIX)
+    )
+
     return dict(
         valid=True,
         handoffId=env_doc['handoffId'],
@@ -1610,6 +1713,7 @@ def verify_handoff_bundle(bundle_dir, *, expected_consumer=None, check_csv_safet
         envelopeSha256=env_sha,
         rawSha256=actual_raw_sha,
         cleanSha256=computed_clean_sha,
+        qcOverrideRecorded=qc_override_recorded,
         payloadPath=payload_path,
         envelope=env_doc,
     )
@@ -1652,10 +1756,11 @@ def main(argv=None):
         if args.as_json:
             print(canonical_json_rfc8785({k: v for k, v in res.items() if k != 'payloadPath'}))
         else:
+            qc_note = ', qc_override=allow_failed_qc' if res['qcOverrideRecorded'] else ''
             print(
                 f"Verified osi-handoff-v2 ({res['handoffId']}): "
                 f"contract={res['payloadContract']}, to={res['toApp']}, "
-                f"file={res['fileName']}, sha256={res['rawSha256'][:12]}"
+                f"file={res['fileName']}, sha256={res['rawSha256'][:12]}{qc_note}"
             )
         return res
 

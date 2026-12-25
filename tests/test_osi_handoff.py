@@ -507,7 +507,9 @@ def test_design_v1_unit_metadata_and_osi_design_bundle(tmp_path):
     b_auto = tmp_path / 'b_auto'
     r_auto = osi_handoff.export_handoff_bundle(str(run_dir), 'bulk.csv', str(b_auto))
     _assert_schema_valid(r_auto['envelope'])
-    assert r_auto['envelope']['provenance']['designRef'] == 'design.v1;unit=mouse;relation=nested;source=user_confirmed;nUnits=2;nSamples=3'
+    assert r_auto['envelope']['provenance']['designRef'] == (
+        'design.v1;unit=mouse;relation=nested;source=user_confirmed;nUnits=2;nSamples=3;scope=summary_only'
+    )
 
     # Explicit --design YAML file + include_design_bundle emits osi.design/1 bundle + sha256 in designRef
     design_yaml = tmp_path / 'design.yaml'
@@ -519,7 +521,7 @@ def test_design_v1_unit_metadata_and_osi_design_bundle(tmp_path):
     contracts = {b['payloadContract']: b for b in r_multi['bundles']}
     assert {'osi.table/1', 'osi.design/1'} <= set(contracts)
     expected_d_sha = osi_handoff.canonical_sha256(design_obj)
-    assert expected_d_sha in contracts['osi.table/1']['envelope']['provenance']['designRef']
+    assert f'scope=validated_design_v1;sha256={expected_d_sha}' in contracts['osi.table/1']['envelope']['provenance']['designRef']
     assert osi_handoff.verify_handoff_bundle(contracts['osi.design/1']['bundleDir'])['valid'] is True
 
     if os.path.isfile(OSI_DESIGN_SCHEMA_PATH):
@@ -867,3 +869,195 @@ def test_p1_c1_control_chars_unexpected_top_files_and_capped_size_read(tmp_path)
     (bdir / 'payload' / 'bulk.csv').write_bytes(orig_payload)
 
     assert osi_handoff.verify_handoff_bundle(str(bdir))['valid'] is True
+
+
+# ------------------------------------------------------------------ 12. Loop 12 (loop_14_rev-platform) P1 regressions
+def test_loop12_p1_1_strict_offline_anonymizes_headers_and_substrings(tmp_path):
+    wide_csv = (
+        'sample,JaneDoe_MRN123,Patient_01_rep2,notes\n'
+        'JaneDoe_MRN123,1.5,2.0,"Lane 1: JaneDoe_MRN123 vs Patient_01_rep2"\n'
+        'S10,3.0,4.0,"Batch S10 and S1 note"\n'
+    )
+    run_dir = tmp_path / 'run'
+    _make_minimal_run(
+        run_dir,
+        csv_name='wide.csv',
+        csv_text=wide_csv,
+        sample_handles={
+            'a_111111111111': 'JaneDoe_MRN123',
+            'a_222222222222': 'Patient_01',
+            'a_333333333333': 'Patient_01_rep2',
+            'a_444444444444': 'S1',
+        },
+    )
+    bdir = tmp_path / 'bundle_strict_wide'
+    res = osi_handoff.export_handoff_bundle(str(run_dir), 'wide.csv', str(bdir), privacy_tier='strict_offline')
+    assert osi_handoff.verify_handoff_bundle(str(bdir))['valid'] is True
+    out_csv = open(res['payloadPath'], encoding='utf-8').read()
+    assert 'JaneDoe_MRN123' not in out_csv
+    assert 'Patient_01_rep2' not in out_csv
+    assert 'Patient_01' not in out_csv
+    assert 'a_111111111111' in out_csv
+    assert 'a_333333333333' in out_csv
+    # Boundary-aware replacement does NOT corrupt S10 when anonymizing S1
+    assert 'S10' in out_csv
+    assert 'Batch S10 and a_444444444444 note' in out_csv
+
+
+def test_loop12_p1_2_non_whitespace_path_redaction_and_unit_preservation(tmp_path):
+    # Non-whitespace delimiters |=<{ caught in both has_absolute_path_in_str and redact_paths_in_text
+    for leaky in (
+        'src=/Users/victim/a.csv',
+        'x|/Users/victim/secret.csv',
+        '</Users/victim/secret.csv>',
+        '{/home/alice/x.csv}',
+    ):
+        assert osi_handoff.has_absolute_path_in_str(leaky) is True
+        redacted = osi_handoff.redact_paths_in_text(leaky)
+        assert 'victim' not in redacted and 'alice' not in redacted
+        assert '[REDACTED_PATH]' in redacted
+
+    # Scientific units with /mL, /uL, /cm2, /well stay intact in CSVs
+    csv_in = (
+        'metric,unit,note\n'
+        'cell_density,cells /mL,"x|/Users/victim/secret.csv"\n'
+        'dna_conc,ng /uL,"src=/tmp/secret/run1.csv"\n'
+        'seeding,cells /cm2,"</etc/passwd>"\n'
+        'copies,copies /well,"{/var/data/plate.csv}"\n'
+    )
+    run_dir = tmp_path / 'run'
+    _make_minimal_run(run_dir, csv_name='units.csv', csv_text=csv_in)
+    bdir = tmp_path / 'bundle_units'
+    res = osi_handoff.export_handoff_bundle(str(run_dir), 'units.csv', str(bdir))
+    assert osi_handoff.verify_handoff_bundle(str(bdir))['valid'] is True
+
+    out_csv = open(res['payloadPath'], encoding='utf-8').read()
+    for unit in ('cells /mL', 'ng /uL', 'cells /cm2', 'copies /well'):
+        assert unit in out_csv
+    for leaked in ('/Users/victim', '/tmp/secret', '/etc/passwd', '/var/data'):
+        assert leaked not in out_csv
+
+    # Verifier rejects tampered CSV smuggling a pipe-delimited host path
+    tampered = b'metric,note\nx,"a|/Users/victim/secret.csv"\n'
+    (bdir / 'payload' / 'units.csv').write_bytes(tampered)
+    env = dict(res['envelope'], sizeBytes=len(tampered),
+               rawSha256=hashlib.sha256(tampered).hexdigest(),
+               cleanSha256=hashlib.sha256(tampered).hexdigest())
+    (bdir / 'envelope.json').write_bytes(osi_handoff.canonical_json_bytes(env))
+    _skill_error('PRIVACY_VIOLATION', osi_handoff.verify_handoff_bundle, str(bdir))
+
+
+def test_loop12_p1_3_rfc8785_int_bounds_csv_overflow_design_dedup_and_bound_cal(tmp_path):
+    # 1. RFC 8785 integer safe-range enforcement (rejects 10**21 and 2**53, allows ±(2**53 - 1))
+    assert osi_handoff.canonical_json_rfc8785((1 << 53) - 1) == '9007199254740991'
+    assert osi_handoff.canonical_json_rfc8785(-((1 << 53) - 1)) == '-9007199254740991'
+    for bad_int in (10 ** 21, -(10 ** 21), 1 << 53, -(1 << 53)):
+        with pytest.raises(ValueError, match='safe range'):
+            osi_handoff.canonical_json_rfc8785(bad_int)
+
+    # 2. CSV float overflow tokens (1e999, -1e500, +1e309) refused on export AND verify
+    for bad_num in ('1e999', '-1e500', '+1e309'):
+        rdir = tmp_path / f'ovf_{bad_num.replace("+", "p").replace("-", "m")}'
+        _make_minimal_run(rdir, csv_name='ovf.csv', csv_text=f'col\n{bad_num}\n')
+        _skill_error(
+            'INVALID_ARGUMENT',
+            osi_handoff.export_handoff_bundle,
+            str(rdir), 'ovf.csv', str(tmp_path / f'b_{bad_num}'),
+        )
+
+    # 3. No duplicate design.v1.json bundle when payloads=['design.v1.json'] & payload_contract='osi.design/1'
+    design_obj = {
+        'schemaVersion': 'design.v1',
+        'experimentalUnit': 'mouse',
+        'unitVsCondition': 'nested',
+        'source': 'user_confirmed',
+        'samples': [
+            {'sampleId': 's1', 'unitId': 'm1', 'condition': 'ctrl', 'role': 'control_baseline'},
+            {'sampleId': 's2', 'unitId': 'm2', 'condition': 'drug', 'role': 'test'},
+        ],
+    }
+    r_des = tmp_path / 'run_design_dedup'
+    _make_minimal_run(r_des)
+    (r_des / 'design.v1.json').write_bytes(osi_handoff.canonical_json_bytes(design_obj))
+    flat_des = tmp_path / 'flat_design_bundle'
+    res_des = osi_handoff.export_run_handoffs(
+        str(r_des), str(flat_des), payloads=['design.v1.json'], payload_contract='osi.design/1', flat=True
+    )
+    assert len(res_des['bundles']) == 1
+    assert osi_handoff.verify_handoff_bundle(str(flat_des))['valid'] is True
+
+    # 4. calibration.status='bound' requires positive umPerPx (rejects null)
+    b_cal = tmp_path / 'b_cal'
+    res_cal = osi_handoff.export_handoff_bundle(str(r_des), 'bulk.csv', str(b_cal))
+    with pytest.raises(ValueError, match='calibration.status=bound requires positive umPerPx'):
+        osi_handoff.validate_handoff_envelope(
+            dict(res_cal['envelope'], calibration={'status': 'bound', 'umPerPx': None})
+        )
+    osi_handoff.validate_handoff_envelope(
+        dict(res_cal['envelope'], calibration={'status': 'bound', 'umPerPx': 1.25})
+    )
+
+
+def test_loop12_p1_4_qc_override_surfaced_summary_design_validated_and_atomic_lock(tmp_path):
+    # 1. verify_handoff_bundle surfaces qcOverrideRecorded=False on passing run and True on override run
+    pass_run = tmp_path / 'pass_run'
+    _make_minimal_run(pass_run, qc_auto='pass')
+    b_pass = tmp_path / 'b_pass'
+    osi_handoff.export_handoff_bundle(str(pass_run), 'bulk.csv', str(b_pass))
+    assert osi_handoff.verify_handoff_bundle(str(b_pass))['qcOverrideRecorded'] is False
+
+    fail_run = tmp_path / 'fail_run'
+    _make_minimal_run(fail_run, qc_auto='failed')
+    b_fail = tmp_path / 'b_fail'
+    osi_handoff.export_handoff_bundle(str(fail_run), 'bulk.csv', str(b_fail), allow_failed_qc=True)
+    v_fail = osi_handoff.verify_handoff_bundle(str(b_fail))
+    assert v_fail['valid'] is True and v_fail['qcOverrideRecorded'] is True
+
+    # 2. Malformed summary.json['design'] fails closed (nSamples < nUnits or unknown key)
+    bad_sd_run = tmp_path / 'bad_sd_run'
+    _make_minimal_run(bad_sd_run)
+    sdoc = json.loads((bad_sd_run / 'summary.json').read_text(encoding='utf-8'))
+    sdoc['design'] = {
+        'experimentalUnit': 'mouse', 'unitVsCondition': 'nested',
+        'source': 'user_confirmed', 'nUnits': 5, 'nSamples': 2,
+    }
+    osi_run.dump(sdoc, str(bad_sd_run / 'summary.json'))
+    _skill_error(
+        'INVALID_ARGUMENT',
+        osi_handoff.export_handoff_bundle,
+        str(bad_sd_run), 'bulk.csv', str(tmp_path / 'b_bad_sd'),
+    )
+
+    # 3. _publish_bundle_atomic refuses pre-existing empty destination dir AND symlinked publish lock
+    empty_dest = tmp_path / 'empty_dest'
+    empty_dest.mkdir()
+    _skill_error(
+        'INVALID_ARGUMENT',
+        osi_handoff.export_handoff_bundle,
+        str(pass_run), 'bulk.csv', str(empty_dest),
+    )
+
+    lock_parent = tmp_path / 'lock_attack'
+    lock_parent.mkdir()
+    target_file = tmp_path / 'victim.txt'
+    target_file.write_text('keep', encoding='utf-8')
+    (lock_parent / '.handoff-publish.lock').symlink_to(target_file)
+    _skill_error(
+        'INVALID_ARGUMENT',
+        osi_handoff.export_handoff_bundle,
+        str(pass_run), 'bulk.csv', str(lock_parent / 'bundle_locked'),
+    )
+    assert target_file.read_text(encoding='utf-8') == 'keep'
+
+
+def test_loop12_ci_workflow_and_security_md():
+    sec_path = os.path.join(ROOT, 'SECURITY.md')
+    ci_path = os.path.join(ROOT, '.github', 'workflows', 'ci.yml')
+    assert os.path.isfile(sec_path)
+    assert os.path.isfile(ci_path)
+    ci_doc = yaml.safe_load(open(ci_path, encoding='utf-8'))
+    assert ci_doc['permissions'] == {'contents': 'read'}
+    for job in ci_doc['jobs'].values():
+        for step in job.get('steps', []):
+            if 'run' in step:
+                assert '${{' not in step['run']
