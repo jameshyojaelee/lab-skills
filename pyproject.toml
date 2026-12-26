@@ -27,7 +27,7 @@ repro-manifest = "lab_skills.__main__:main_repro_manifest"
 export-handoff = "lab_skills.__main__:main_export_handoff"
 
 [dependency-groups]
-dev = ["pytest>=8", "jsonschema>=4.18"]
+dev = ["pytest>=8", "pytest-xdist>=3.6", "jsonschema>=4.18"]
 
 # The wheel keeps the repo's own layout under lab_skills/, so every script finds _shared/ the same way
 # whether it runs from a checkout, a symlinked skill folder or an installed package.
@@ -44,3 +44,4 @@ only-include = ["lab_skills", "skills", "_shared"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = [".", "tests"]
+addopts = "-n auto --dist worksteal"

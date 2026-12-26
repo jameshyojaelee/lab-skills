@@ -18,8 +18,9 @@ Run records (`summary.json`, `run.osi.json`) are written with `_shared/osi_run.p
 Rules:
 - Run the scripts with a config; do not rewrite the analysis inline. If the script cannot do
   what is needed, extend it, add a test, and keep project-specific values in configs.
-- Run `uv run pytest -q` (or `python3 -m pytest -q tests`) after any script change. Results for the examples must not change
+- Run `uv run pytest -q` (configured with `pytest-xdist` `-n auto --dist worksteal`; pass `-n 0` to run serially when debugging). Results for the examples must not change
   unless the change is intended and the expected files are updated in the same commit.
+- Search tracked files with `git grep` instead of `grep -rn` so `.venv/` and generated outputs are skipped.
 - Report with the QC and reporting sections of the SKILL.md: define every metric, list controls
   present and missing, mark bounds from clipping, label claims verified / inferred / estimate. Report `refused`,
   `missing_evidence` and `import_error` in those words; none of them means the check passed.
